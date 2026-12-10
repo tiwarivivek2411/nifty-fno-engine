@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.nifty.fnoengine</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/caffeinate</string>
+        <string>-i</string>
+        <string>-s</string>
+        <string>-u</string>
+        <string>__PYTHON_BIN__</string>
+        <string>__WORK_DIR__/main.py</string>
+        <string>--mode</string>
+        <string>live</string>
+        <string>--wait-for-totp</string>
+        <string>--notify-totp</string>
+        <string>--host</string>
+        <string>0.0.0.0</string>
+        <string>--algo</string>
+        <string>all</string>
+        <string>--exec-mode</string>
+        <string>all</string>
+        <string>--strike-offset</string>
+        <string>ATM,OTM,ITM</string>
+        <string>--dte-mode</string>
+        <string>all</string>
+        <string>--interval</string>
+        <string>1m,3m,5m,15m</string>
+        <string>--sl-tp</string>
+        <string>SL10_TP20,SL10_TP30,FIXED_10X,SL20_TP50,SL20_TP60,FIXED_15X,SL50_TP100</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>__WORK_DIR__</string>
+
+    <key>StartCalendarInterval</key>
+    <array>
+        <dict><key>Weekday</key><integer>1</integer><key>Hour</key><integer>9</integer><key>Minute</key><integer>15</integer></dict>
+        <dict><key>Weekday</key><integer>2</integer><key>Hour</key><integer>9</integer><key>Minute</key><integer>15</integer></dict>
+        <dict><key>Weekday</key><integer>3</integer><key>Hour</key><integer>9</integer><key>Minute</key><integer>15</integer></dict>
+        <dict><key>Weekday</key><integer>4</integer><key>Hour</key><integer>9</integer><key>Minute</key><integer>15</integer></dict>
+        <dict><key>Weekday</key><integer>5</integer><key>Hour</key><integer>9</integer><key>Minute</key><integer>15</integer></dict>
+    </array>
+
+    <key>StandardOutPath</key>
+    <string>__LOG_DIR__/launchd_stdout.log</string>
+
+    <key>StandardErrorPath</key>
+    <string>__LOG_DIR__/launchd_stderr.log</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>PYTHONUNBUFFERED</key>
+        <string>1</string>
+    </dict>
+
+    <key>ProcessType</key>
+    <string>Standard</string>
+
+    <key>RunAtLoad</key>
+    <false/>
+</dict>
+</plist>
