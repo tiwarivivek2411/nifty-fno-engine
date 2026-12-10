@@ -90,6 +90,36 @@
         "multiplier": 0,
         "sl_pct": 0.0,
         "tp_pct": 0.0
+      },
+      "SL10_TP20": {
+        "mode": "FIXED_PCT",
+        "multiplier": 5,
+        "sl_pct": 0.10,
+        "tp_pct": 0.20
+      },
+      "SL10_TP30": {
+        "mode": "FIXED_PCT",
+        "multiplier": 5,
+        "sl_pct": 0.10,
+        "tp_pct": 0.30
+      },
+      "SL20_TP50": {
+        "mode": "FIXED_PCT",
+        "multiplier": 10,
+        "sl_pct": 0.20,
+        "tp_pct": 0.50
+      },
+      "SL20_TP60": {
+        "mode": "FIXED_PCT",
+        "multiplier": 10,
+        "sl_pct": 0.20,
+        "tp_pct": 0.60
+      },
+      "SL50_TP100": {
+        "mode": "FIXED_PCT",
+        "multiplier": 25,
+        "sl_pct": 0.50,
+        "tp_pct": 1.00
       }
     }
   },

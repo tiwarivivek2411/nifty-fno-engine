@@ -3,10 +3,54 @@ from typing import Dict, List, Optional
 
 import pandas as pd
 
+from .algorithms import ALGO_REGISTRY
+from .algorithms.base import BaseAlgorithm
 from .data_feed import parse_timeframe, resample_ohlc_dataframe
 from .execution_modes import QuoteProvider
 from .nifty_universe import NIFTY_SPOT_TOKEN, NiftyUniverse
 from .strategy_factory import StrategyFactory
+
+
+class _NullLedger:
+    """In-memory no-op ledger for fast multi-thousand-engine parameter sweeps."""
+
+    def record_entry(self, *args, **kwargs) -> None:
+        pass
+
+    def record_exit(self, *args, **kwargs) -> None:
+        pass
+
+    def write_portfolio_state(self, *args, **kwargs) -> None:
+        pass
+
+    def read_trades_csv(self) -> List[dict]:
+        return []
+
+    def read_portfolio_state(self) -> Optional[dict]:
+        return None
+
+
+class _PrecomputedSignalAlgo(BaseAlgorithm):
+    """Replays precomputed (bias, atr_pct) arrays so N-way grid sweeps compute indicators only once per (tf, algo)."""
+
+    def __init__(self, name: str, biases: List[str], atr_pcts: List[float]):
+        self.name = name
+        self.biases = biases
+        self.atr_pcts = atr_pcts
+        self.idx = -1
+
+    def on_data(self, candle: dict) -> None:
+        self.idx += 1
+
+    def generate_bias(self) -> str:
+        if 0 <= self.idx < len(self.biases):
+            return self.biases[self.idx]
+        return "HOLD"
+
+    def current_atr_pct(self) -> float:
+        if 0 <= self.idx < len(self.atr_pcts):
+            return self.atr_pcts[self.idx]
+        return 0.0
 
 
 class NiftyFNOBacktester:
@@ -111,6 +155,8 @@ class NiftyFNOBacktester:
         angel_client=None,
         quotes_by_ts: Optional[Dict[str, Dict[str, float]]] = None,
         quotes_df: Optional[pd.DataFrame] = None,
+        write_trade_files: bool = True,
+        precompute_signals: bool = True,
     ) -> pd.DataFrame:
         os.makedirs(report_dir, exist_ok=True)
         tfs = [parse_timeframe(t)[0] for t in (timeframes or ["1m"])]
@@ -138,13 +184,17 @@ class NiftyFNOBacktester:
             universe=universe,
             quote_provider=qp,
             angel_client=angel_client,
-            isolated_ledgers=True,
+            isolated_ledgers=write_trade_files,
             ledger_root=os.path.join(report_dir, "trades"),
-            reset_ledgers=True,
+            reset_ledgers=write_trade_files,
             restore_state=False,
             sync_every_bar=False,
             use_broker_margin=False,
         )
+        if not write_trade_files:
+            null_ledger = _NullLedger()
+            for eng in engines.values():
+                eng.ledger = null_ledger
 
         tf_dfs: Dict[str, pd.DataFrame] = {tf: resample_ohlc_dataframe(df, tf) for tf in tfs}
         engines_by_tf: Dict[str, List] = {}
@@ -155,17 +205,42 @@ class NiftyFNOBacktester:
             tf_engines = engines_by_tf.get(tf, [])
             if not tf_engines or tf_df.empty:
                 continue
+
+            candles: List[dict] = []
+            bar_quotes_list: List[Optional[Dict[str, float]]] = []
             for _, row in tf_df.iterrows():
                 ts_str = str(row["timestamp"])[:19].replace("T", " ")
-                candle = {
-                    "timestamp": ts_str,
-                    "open": float(row["open"]),
-                    "high": float(row["high"]),
-                    "low": float(row["low"]),
-                    "close": float(row["close"]),
-                    "volume": float(row.get("volume", 0.0) or 0.0),
-                }
-                bar_quotes = ts_quotes.get(ts_str) or ts_quotes.get(ts_str[:16])
+                candles.append(
+                    {
+                        "timestamp": ts_str,
+                        "open": float(row["open"]),
+                        "high": float(row["high"]),
+                        "low": float(row["low"]),
+                        "close": float(row["close"]),
+                        "volume": float(row.get("volume", 0.0) or 0.0),
+                    }
+                )
+                bar_quotes_list.append(ts_quotes.get(ts_str) or ts_quotes.get(ts_str[:16]))
+
+            if precompute_signals:
+                sig_cache: Dict[str, tuple] = {}
+                for eng in tf_engines:
+                    aname = eng.algorithm.name
+                    if aname not in sig_cache:
+                        # Find matching registry key by class or fresh instance
+                        cls = type(eng.algorithm)
+                        fresh = cls()
+                        biases: List[str] = []
+                        atrs: List[float] = []
+                        for c in candles:
+                            fresh.on_data(c)
+                            biases.append(fresh.generate_bias())
+                            atrs.append(fresh.current_atr_pct())
+                        sig_cache[aname] = (biases, atrs)
+                    biases, atrs = sig_cache[aname]
+                    eng.algorithm = _PrecomputedSignalAlgo(aname, biases, atrs)
+
+            for candle, bar_quotes in zip(candles, bar_quotes_list):
                 for eng in tf_engines:
                     eng.on_candle(candle, quotes=bar_quotes)
 
