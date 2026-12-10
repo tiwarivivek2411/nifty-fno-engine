@@ -1,19 +1,132 @@
 from datetime import datetime
+import os
 import threading
-from typing import Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
-from flask import Flask, jsonify, request
+from flask import Flask, jsonify, render_template_string, request
 
+from .angel_client import AngelFNOClient
 from .data_feed import NiftyTickToCandleAggregator
 from .engine import PaperTradingEngine
 from .nifty_universe import NIFTY_SPOT_TOKEN, is_valid_nifty_spot, validate_nifty_payload
 from .strategy_factory import StrategyFactory
+from .totp_notifier import extract_totp_code, parse_whatsapp_inbound
+
+
+_MOBILE_TOTP_HTML = """<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
+  <title>NIFTY F&O Engine — Morning TOTP</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+           background: #0f172a; color: #f8fafc; margin: 0; padding: 24px 16px;
+           display: flex; justify-content: center; }
+    .card { width: 100%; max-width: 400px; background: #1e293b; border-radius: 16px;
+            padding: 24px; box-shadow: 0 12px 32px rgba(0,0,0,0.4); }
+    h1 { font-size: 1.25rem; margin: 0 0 8px; }
+    .sub { color: #94a3b8; font-size: 0.9rem; margin-bottom: 18px; }
+    .badge { display: inline-block; padding: 6px 12px; border-radius: 999px;
+             font-size: 0.8rem; font-weight: 600; margin-bottom: 18px; }
+    .badge.ok { background: #064e3b; color: #6ee7b7; }
+    .badge.wait { background: #78350f; color: #fcd34d; }
+    label { display: block; font-size: 0.85rem; color: #cbd5e1; margin-bottom: 6px; }
+    input { width: 100%; box-sizing: border-box; padding: 14px; font-size: 1.4rem;
+            letter-spacing: 0.35rem; text-align: center; border-radius: 10px;
+            border: 1px solid #334155; background: #0f172a; color: #fff; margin-bottom: 14px; }
+    input.secret { font-size: 1rem; letter-spacing: normal; text-align: left; }
+    button { width: 100%; padding: 14px; font-size: 1rem; font-weight: 600;
+             border: none; border-radius: 10px; background: #2563eb; color: #fff; cursor: pointer; }
+    button:disabled { opacity: 0.6; }
+    #msg { margin-top: 14px; font-size: 0.9rem; min-height: 20px; }
+    .err { color: #fca5a5; }
+    .oktxt { color: #6ee7b7; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>NIFTY F&amp;O Engine</h1>
+    <div class="sub">Angel One SmartAPI Daily TOTP Login</div>
+    <div id="statusBadge" class="badge {{ 'ok' if authenticated else 'wait' }}">
+      {{ 'Authenticated for today' if authenticated else 'Waiting for 6-digit TOTP' }}
+    </div>
+    <form id="totpForm">
+      <label for="totp">6-Digit Angel One TOTP</label>
+      <input id="totp" name="totp" type="text" inputmode="numeric" pattern="[0-9]{6}"
+             maxlength="6" autocomplete="one-time-code" placeholder="000000" required autofocus />
+      {% if secret_required %}
+      <label for="secret">Webhook Secret</label>
+      <input id="secret" name="secret" class="secret" type="password" value="{{ prefill_secret }}"
+             placeholder="Enter WEBHOOK_SECRET" required />
+      {% endif %}
+      <button id="btn" type="submit">Authenticate Today's Session</button>
+    </form>
+    <div id="msg"></div>
+  </div>
+  <script>
+    const form = document.getElementById('totpForm');
+    const msg = document.getElementById('msg');
+    const btn = document.getElementById('btn');
+    const badge = document.getElementById('statusBadge');
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      btn.disabled = true;
+      msg.className = '';
+      msg.textContent = 'Verifying TOTP with Angel One...';
+      const body = { totp: document.getElementById('totp').value.trim() };
+      const secEl = document.getElementById('secret');
+      if (secEl) body.secret = secEl.value.trim();
+      try {
+        const res = await fetch('/auth/totp', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body)
+        });
+        const data = await res.json();
+        if (res.ok) {
+          msg.className = 'oktxt';
+          msg.textContent = 'Authenticated! Session cached for today.';
+          badge.className = 'badge ok';
+          badge.textContent = 'Authenticated for today';
+        } else {
+          msg.className = 'err';
+          msg.textContent = data.error || 'Authentication failed';
+        }
+      } catch (err) {
+        msg.className = 'err';
+        msg.textContent = 'Network error: ' + err.message;
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>
+"""
+
+
+def _mask_client_code(code: Optional[str]) -> str:
+    if not code:
+        return ""
+    s = str(code).strip()
+    if len(s) <= 3:
+        return "***"
+    return f"{s[:2]}***{s[-2:]}"
 
 
 def create_webhook_app(
     engines: Dict[str, PaperTradingEngine],
     webhook_secret: str = "",
     interval: str = "FIVE_MINUTE",
+    angel_client: Optional[AngelFNOClient] = None,
+    angel_client_factory: Optional[Callable[[], AngelFNOClient]] = None,
+    totp_event: Optional[threading.Event] = None,
+    totp_web_secret: str = "",
+    tokens_path: str = "tokens.json",
+    whatsapp_verify_token: str = "",
+    whatsapp_allowed_from: str = "",
+    notifier: Optional[Any] = None,
 ) -> Flask:
     """
     Creates the Flask webhook server for receiving live NIFTY F&O ticks,
@@ -38,6 +151,78 @@ def create_webhook_app(
         auth = request.headers.get("Authorization", "")
         bearer = auth.replace("Bearer ", "").strip() if auth.startswith("Bearer ") else ""
         return hdr == webhook_secret or bearer == webhook_secret
+
+    def _effective_totp_secret() -> str:
+        return totp_web_secret or webhook_secret
+
+    def _is_totp_authorized(payload: Optional[dict] = None) -> bool:
+        sec = _effective_totp_secret()
+        if not sec:
+            return True
+        hdr = request.headers.get("X-Webhook-Secret", "")
+        auth = request.headers.get("Authorization", "")
+        bearer = auth.replace("Bearer ", "").strip() if auth.startswith("Bearer ") else ""
+        qsec = request.args.get("secret", "")
+        psec = str((payload or {}).get("secret", ""))
+        fsec = str(request.form.get("secret", ""))
+        return sec in {hdr, bearer, qsec, psec, fsec}
+
+    def _resolve_angel_client() -> Optional[AngelFNOClient]:
+        if angel_client is not None:
+            return angel_client
+        if angel_client_factory is not None:
+            return angel_client_factory()
+        api_key = (os.getenv("ANGEL_API_KEY") or os.getenv("SMART_API_KEY") or "").strip()
+        client_code = (os.getenv("ANGEL_CLIENT_CODE") or os.getenv("CLIENT_CODE") or "").strip()
+        password = (os.getenv("ANGEL_PASSWORD") or os.getenv("CLIENT_PASSWORD") or "").strip()
+        totp_secret = (os.getenv("ANGEL_TOTP_SECRET") or os.getenv("TOTP_SECRET") or "").strip()
+        if not all([api_key, client_code, password]):
+            return None
+        return AngelFNOClient(
+            api_key=api_key,
+            client_code=client_code,
+            password=password,
+            totp_secret=totp_secret,
+            tokens_path=tokens_path,
+        )
+
+    def _authenticate_with_code(code: str, source: str = "web") -> tuple:
+        client = _resolve_angel_client()
+        if client is None:
+            return False, 400, "Angel credentials are not configured on the server."
+        try:
+            client.login_with_totp(totp_code=code, use_cached_tokens=False)
+        except ValueError as exc:
+            return False, 400, str(exc)
+        except Exception as exc:
+            return False, 401, str(exc)
+        if totp_event is not None:
+            totp_event.set()
+        if notifier is not None:
+            try:
+                if notifier.configured_channels():
+                    notifier.send_confirmation(
+                        f"Angel One TOTP verified via {source} for {datetime.now().strftime('%Y-%m-%d')}."
+                    )
+            except Exception:
+                pass
+        saved_at = (client.session_data or {}).get("savedAt") or datetime.now().isoformat()
+        return True, 200, saved_at
+
+    def _current_auth_status() -> dict:
+        tpath = angel_client.tokens_path if angel_client is not None else tokens_path
+        valid, data = AngelFNOClient.inspect_tokens(tpath)
+        if not valid and angel_client is not None and getattr(angel_client, "auth_token", None):
+            valid = True
+            data = angel_client.session_data or {"clientCode": angel_client.client_code}
+        return {
+            "authenticated": bool(valid),
+            "date": datetime.now().strftime("%Y-%m-%d"),
+            "saved_at": data.get("savedAt") if valid else None,
+            "masked_client_code": _mask_client_code(
+                data.get("clientCode") or (angel_client.client_code if angel_client else "")
+            ),
+        }
 
     @app.get("/health")
     def health():
@@ -214,5 +399,69 @@ def create_webhook_app(
     def paper_trades():
         out = {name: eng.ledger.read_trades_csv() for name, eng in engines.items()}
         return jsonify(out)
+
+    @app.get("/totp")
+    def totp_page():
+        status = _current_auth_status()
+        return render_template_string(
+            _MOBILE_TOTP_HTML,
+            authenticated=status["authenticated"],
+            secret_required=bool(_effective_totp_secret()),
+            prefill_secret=request.args.get("secret", ""),
+        )
+
+    @app.get("/auth/status")
+    def auth_status():
+        return jsonify(_current_auth_status())
+
+    @app.post("/auth/totp")
+    def submit_totp():
+        payload = request.get_json(silent=True) or {}
+        if not _is_totp_authorized(payload):
+            return jsonify({"error": "Unauthorized"}), 401
+        raw_totp = (
+            payload.get("totp")
+            or payload.get("code")
+            or payload.get("otp")
+            or request.form.get("totp")
+            or request.form.get("code")
+            or request.form.get("otp")
+            or ""
+        )
+        code = extract_totp_code(str(raw_totp))
+        if not code or str(raw_totp).strip() != code:
+            return jsonify({"error": "Invalid TOTP: expected exact 6-digit code"}), 400
+        ok, status_code, detail = _authenticate_with_code(code, source="mobile_web")
+        if not ok:
+            return jsonify({"error": detail}), status_code
+        return jsonify({"status": "authenticated", "saved_at": detail})
+
+    @app.get("/webhook/whatsapp")
+    def whatsapp_verify():
+        mode = request.args.get("hub.mode", "")
+        token = request.args.get("hub.verify_token", "")
+        challenge = request.args.get("hub.challenge", "")
+        if mode == "subscribe" and (not whatsapp_verify_token or token == whatsapp_verify_token):
+            return challenge, 200
+        return jsonify({"error": "Forbidden"}), 403
+
+    @app.post("/webhook/whatsapp")
+    def whatsapp_inbound():
+        payload = request.get_json(silent=True)
+        sender, code, err = parse_whatsapp_inbound(
+            json_payload=payload,
+            form_data=request.form,
+            allowed_from=whatsapp_allowed_from,
+        )
+        if err == "non_message_event":
+            return jsonify({"status": "ignored", "reason": err}), 200
+        if err == "unauthorized_sender":
+            return jsonify({"error": "Unauthorized WhatsApp sender"}), 403
+        if err or not code:
+            return jsonify({"error": err or "No 6-digit TOTP found in message"}), 400
+        ok, status_code, detail = _authenticate_with_code(code, source="whatsapp")
+        if not ok:
+            return jsonify({"error": detail}), status_code
+        return jsonify({"status": "authenticated", "sender": sender, "saved_at": detail})
 
     return app

@@ -23,6 +23,7 @@ from src.option_pricing import (
     estimate_naked_sell_margin,
 )
 from src.strategy_factory import StrategyFactory
+from src.totp_notifier import TotpNotificationConfig, TotpNotifier, wait_for_remote_totp
 from src.webhook_server import create_webhook_app
 
 
@@ -81,6 +82,20 @@ def load_angel_credentials(cred_config_path: Optional[str] = None) -> Dict[str, 
     }
 
 
+def build_unauthenticated_angel_client_from_env(
+    cred_config_path: Optional[str] = None,
+    tokens_path: str = "tokens.json",
+) -> AngelFNOClient:
+    creds = load_angel_credentials(cred_config_path=cred_config_path)
+    return AngelFNOClient(
+        api_key=creds["api_key"],
+        client_code=creds["client_code"],
+        password=creds["password"],
+        totp_secret=creds["totp_secret"],
+        tokens_path=tokens_path,
+    )
+
+
 def build_angel_client_from_env(
     totp: Optional[str] = None,
     login_method: str = "totp",
@@ -88,13 +103,7 @@ def build_angel_client_from_env(
     prompt_totp: bool = False,
     cred_config_path: Optional[str] = None,
 ) -> AngelFNOClient:
-    creds = load_angel_credentials(cred_config_path=cred_config_path)
-    client = AngelFNOClient(
-        api_key=creds["api_key"],
-        client_code=creds["client_code"],
-        password=creds["password"],
-        totp_secret=creds["totp_secret"],
-    )
+    client = build_unauthenticated_angel_client_from_env(cred_config_path=cred_config_path)
     client.login(
         method=login_method,
         totp_code=totp,
@@ -224,11 +233,36 @@ def run_margin_demo(spot: float = 24000.0, config: dict = None) -> None:
     print(f"Hedged Sell Margin/Lot: Rs {hedged['hedged_margin']:,.2f} (Saved Rs {naked - hedged['hedged_margin']:,.2f})")
 
 
+def _start_http_server_thread(app, host: str, port: int, description: str) -> bool:
+    import socket
+    from werkzeug.serving import make_server
+
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind((host, port))
+        server = make_server(host, port, app, threaded=True)
+    except (OSError, SystemExit) as exc:
+        print(f"Warning: could not bind {description} on http://{host}:{port} ({exc}).")
+        return False
+    srv = threading.Thread(target=server.serve_forever, daemon=True)
+    srv.start()
+    print(f"{description} running on http://{host}:{port}")
+    return True
+
+
 def main():
     parser = argparse.ArgumentParser(description="NIFTY F&O Paper Trading & Webhook Engine")
     parser.add_argument(
         "--mode",
-        choices=["webhook", "live", "backtest", "list-algos", "margin-demo"],
+        choices=[
+            "webhook",
+            "live",
+            "backtest",
+            "list-algos",
+            "margin-demo",
+            "totp-notify",
+            "totp-listen",
+        ],
         default="webhook",
     )
     parser.add_argument("--config", default="config/default_config.json")
@@ -250,6 +284,27 @@ def main():
     )
     parser.add_argument("--force-login", action="store_true", help="Ignore cached tokens.json and re-authenticate")
     parser.add_argument("--prompt-totp", action="store_true", help="Prompt interactively for 6-digit TOTP")
+    parser.add_argument(
+        "--wait-for-totp",
+        action="store_true",
+        help="Wait for remote TOTP from phone (/totp, WhatsApp, or Telegram) instead of blocking terminal input",
+    )
+    parser.add_argument(
+        "--notify-totp",
+        action="store_true",
+        help="Send morning phone notification (WhatsApp/Telegram/ntfy/Email) requesting today's TOTP",
+    )
+    parser.add_argument(
+        "--no-notify-totp",
+        action="store_true",
+        help="Suppress outbound phone notification when waiting in totp-listen mode",
+    )
+    parser.add_argument(
+        "--totp-timeout",
+        type=int,
+        default=None,
+        help="Max seconds to wait for remote TOTP (default from config: 3600)",
+    )
     parser.add_argument("--host", default=None)
     parser.add_argument("--port", type=int, default=None)
     parser.add_argument("--csv", default=None, help="CSV path for offline NIFTY backtest")
@@ -264,6 +319,7 @@ def main():
 
     config = load_config(args.config)
     interval = args.interval or config.get("webhook", {}).get("interval", "ONE_MINUTE")
+    totp_cfg = config.get("totp_notifications", {})
 
     if args.mode == "list-algos":
         print("Algorithms (10):", StrategyFactory.list_algorithms())
@@ -275,13 +331,83 @@ def main():
         run_margin_demo(config=config)
         return
 
+    if args.mode == "totp-notify":
+        load_dotenv()
+        client = build_unauthenticated_angel_client_from_env(cred_config_path=args.cred_config)
+        if not args.force_login and client.load_tokens():
+            print("Today's Angel One session is already authenticated in tokens.json.")
+            return
+        notifier = TotpNotifier(TotpNotificationConfig.from_env())
+        channels = notifier.configured_channels()
+        if not channels:
+            print(
+                "No notification channels configured in .env "
+                "(set WHATSAPP_CALLMEBOT_*, TELEGRAM_*, NTFY_TOPIC, SMTP_*, or NOTIFY_WEBHOOK_URL)."
+            )
+            return
+        results = notifier.send_morning_prompt(client_code=client.client_code)
+        print("Morning TOTP notification dispatch:", json.dumps(results, indent=2))
+        return
+
+    if args.mode == "totp-listen":
+        load_dotenv()
+        client = build_unauthenticated_angel_client_from_env(cred_config_path=args.cred_config)
+        if not args.force_login and client.load_tokens():
+            print("Today's Angel One session is already authenticated in tokens.json.")
+            return
+        notif_cfg = TotpNotificationConfig.from_env()
+        notifier = TotpNotifier(notif_cfg)
+        totp_event = threading.Event()
+        if not args.no_status_server:
+            app = create_webhook_app(
+                engines={},
+                webhook_secret=os.getenv("WEBHOOK_SECRET", ""),
+                interval=interval,
+                angel_client=client,
+                totp_event=totp_event,
+                totp_web_secret=notif_cfg.web_secret,
+                whatsapp_verify_token=notif_cfg.whatsapp_verify_token,
+                whatsapp_allowed_from=notif_cfg.effective_whatsapp_allowed_from(),
+                notifier=notifier,
+            )
+            host = args.host or config.get("webhook", {}).get("host", "127.0.0.1")
+            port = args.port or int(totp_cfg.get("listen_port", 5056))
+            _start_http_server_thread(app, host, port, "Phone TOTP Receiver (/totp)")
+
+        timeout_s = float(args.totp_timeout or totp_cfg.get("wait_timeout_seconds", 3600))
+        poll_s = float(totp_cfg.get("poll_interval_seconds", 2.0))
+        should_notify = (not args.no_notify_totp) and (args.notify_totp or True)
+        print(f"Waiting up to {int(timeout_s)}s for TOTP via phone (channels={notifier.configured_channels()})...")
+        ok = wait_for_remote_totp(
+            angel_client=client,
+            notifier=notifier,
+            totp_event=totp_event,
+            timeout_seconds=timeout_s,
+            poll_interval=poll_s,
+            notify=should_notify,
+            ignore_cached_tokens=args.force_login,
+        )
+        if ok:
+            print("Angel One TOTP authenticated and tokens.json cached for today.")
+            return
+        raise SystemExit("Timed out waiting for Angel One TOTP from phone.")
+
     if args.mode == "webhook":
         load_dotenv()
+        notif_cfg = TotpNotificationConfig.from_env()
+        notifier = TotpNotifier(notif_cfg)
         engines = build_engines_from_args(args, config)
         app = create_webhook_app(
             engines=engines,
             webhook_secret=os.getenv("WEBHOOK_SECRET", ""),
             interval=interval,
+            angel_client_factory=lambda: build_unauthenticated_angel_client_from_env(
+                cred_config_path=args.cred_config
+            ),
+            totp_web_secret=notif_cfg.web_secret,
+            whatsapp_verify_token=notif_cfg.whatsapp_verify_token,
+            whatsapp_allowed_from=notif_cfg.effective_whatsapp_allowed_from(),
+            notifier=notifier,
         )
         host = args.host or config.get("webhook", {}).get("host", "127.0.0.1")
         port = args.port or int(config.get("webhook", {}).get("port", 5055))
@@ -314,13 +440,17 @@ def main():
 
     if args.mode == "live":
         load_dotenv()
-        client = build_angel_client_from_env(
-            totp=args.totp,
-            login_method=args.login_method,
-            force_login=args.force_login,
-            prompt_totp=args.prompt_totp,
-            cred_config_path=args.cred_config,
+        notif_cfg = TotpNotificationConfig.from_env()
+        notifier = TotpNotifier(notif_cfg)
+        totp_event = threading.Event()
+        wait_remote = args.wait_for_totp or (
+            os.getenv("TOTP_WAIT_REMOTE", "").strip().lower() in {"1", "true", "yes", "on"}
         )
+        notify_remote = args.notify_totp or (
+            os.getenv("TOTP_NOTIFY_ON_WAIT", "").strip().lower() in {"1", "true", "yes", "on"}
+        )
+
+        client = build_unauthenticated_angel_client_from_env(cred_config_path=args.cred_config)
         universe = NiftyUniverse(
             lot_size=int(config["nifty"]["lot_size"]),
             strike_step=int(config["nifty"]["strike_step"]),
@@ -328,6 +458,57 @@ def main():
         )
         universe.load_scrip_master(download=True)
         engines = build_engines_from_args(args, config, angel_client=client, universe=universe)
+
+        if not args.no_status_server:
+            app = create_webhook_app(
+                engines=engines,
+                webhook_secret=os.getenv("WEBHOOK_SECRET", ""),
+                interval=interval,
+                angel_client=client,
+                totp_event=totp_event,
+                totp_web_secret=notif_cfg.web_secret,
+                whatsapp_verify_token=notif_cfg.whatsapp_verify_token,
+                whatsapp_allowed_from=notif_cfg.effective_whatsapp_allowed_from(),
+                notifier=notifier,
+            )
+            host = args.host or config.get("webhook", {}).get("host", "127.0.0.1")
+            port = args.port or int(config.get("webhook", {}).get("port", 5055))
+            _start_http_server_thread(
+                app,
+                host,
+                port,
+                "Live Status & TOTP API (/leaderboard, /pnl, /totp)",
+            )
+
+        already_authed = (not args.force_login) and client.load_tokens()
+        if args.totp or args.login_method == "browser" or (not wait_remote) or (
+            not args.prompt_totp and not args.wait_for_totp and bool(client.totp_secret)
+        ):
+            if not already_authed or args.totp or args.force_login:
+                client.login(
+                    method=args.login_method,
+                    totp_code=args.totp,
+                    use_cached_tokens=not args.force_login,
+                    force_totp_prompt=args.prompt_totp,
+                )
+        elif not already_authed:
+            timeout_s = float(args.totp_timeout or totp_cfg.get("wait_timeout_seconds", 3600))
+            poll_s = float(totp_cfg.get("poll_interval_seconds", 2.0))
+            print(
+                f"Waiting up to {int(timeout_s)}s for remote TOTP from phone "
+                f"(channels={notifier.configured_channels()}, web=/totp)..."
+            )
+            ok = wait_for_remote_totp(
+                angel_client=client,
+                notifier=notifier,
+                totp_event=totp_event,
+                timeout_seconds=timeout_s,
+                poll_interval=poll_s,
+                notify=notify_remote,
+                ignore_cached_tokens=args.force_login,
+            )
+            if not ok:
+                raise SystemExit("Timed out waiting for Angel One TOTP in --mode live.")
 
         if not args.no_bootstrap:
             boot = bootstrap_live_from_0915(
@@ -340,21 +521,6 @@ def main():
                 f"09:15 Bootstrap ({interval}): warmup={boot['warmup_candles']} candles, "
                 f"today={boot['today_candles']} candles, replayed={boot['replayed_candles']}"
             )
-
-        if not args.no_status_server:
-            app = create_webhook_app(
-                engines=engines,
-                webhook_secret=os.getenv("WEBHOOK_SECRET", ""),
-                interval=interval,
-            )
-            host = args.host or config.get("webhook", {}).get("host", "127.0.0.1")
-            port = args.port or int(config.get("webhook", {}).get("port", 5055))
-            srv = threading.Thread(
-                target=lambda: app.run(host=host, port=port, use_reloader=False),
-                daemon=True,
-            )
-            srv.start()
-            print(f"Live Status & Webhook API running on http://{host}:{port} (/leaderboard, /pnl, /positions)")
 
         feed_holder = {"feed": None}
 

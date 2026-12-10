@@ -1,9 +1,10 @@
 import json
 import os
+import threading
 import time
 import webbrowser
 from datetime import datetime
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 import pandas as pd
@@ -42,6 +43,7 @@ class AngelFNOClient:
         self.auth_token: Optional[str] = None
         self.refresh_token: Optional[str] = None
         self.feed_token: Optional[str] = None
+        self._login_lock = threading.RLock()
 
     def resolve_totp(
         self,
@@ -80,46 +82,47 @@ class AngelFNOClient:
         """
         Authenticates with Angel SmartAPI using Client Code, Password/MPIN, and TOTP.
         """
-        explicit_totp = totp_code is not None and str(totp_code).strip() != ""
-        if use_cached_tokens and not explicit_totp and not force_prompt and self.load_tokens():
-            return True
+        with self._login_lock:
+            explicit_totp = totp_code is not None and str(totp_code).strip() != ""
+            if use_cached_tokens and not explicit_totp and not force_prompt and self.load_tokens():
+                return True
 
-        if not all([self.api_key, self.client_code, self.password]):
-            raise ValueError(
-                "Missing Angel credentials (api_key, client_code, or password/mpin)."
+            if not all([self.api_key, self.client_code, self.password]):
+                raise ValueError(
+                    "Missing Angel credentials (api_key, client_code, or password/mpin)."
+                )
+
+            totp = self.resolve_totp(
+                totp_code=totp_code, prompt_fn=prompt_fn, force_prompt=force_prompt
             )
+            response = self.smart_api.generateSession(self.client_code, self.password, totp)
 
-        totp = self.resolve_totp(
-            totp_code=totp_code, prompt_fn=prompt_fn, force_prompt=force_prompt
-        )
-        response = self.smart_api.generateSession(self.client_code, self.password, totp)
+            if not response or not response.get("status"):
+                msg = response.get("message") if isinstance(response, dict) else str(response)
+                raise RuntimeError(f"Angel TOTP login failed: {msg}")
 
-        if not response or not response.get("status"):
-            msg = response.get("message") if isinstance(response, dict) else str(response)
-            raise RuntimeError(f"Angel TOTP login failed: {msg}")
+            data = response.get("data", {})
+            self.auth_token = data.get("jwtToken")
+            self.refresh_token = data.get("refreshToken")
+            self.feed_token = data.get("feedToken") or self.smart_api.getfeedToken()
+            self.session_data = {
+                "jwtToken": self.auth_token,
+                "refreshToken": self.refresh_token,
+                "feedToken": self.feed_token,
+                "clientCode": self.client_code,
+                "savedAt": datetime.now().isoformat(),
+            }
 
-        data = response.get("data", {})
-        self.auth_token = data.get("jwtToken")
-        self.refresh_token = data.get("refreshToken")
-        self.feed_token = data.get("feedToken") or self.smart_api.getfeedToken()
-        self.session_data = {
-            "jwtToken": self.auth_token,
-            "refreshToken": self.refresh_token,
-            "feedToken": self.feed_token,
-            "clientCode": self.client_code,
-            "savedAt": datetime.now().isoformat(),
-        }
+            if self.auth_token:
+                self.smart_api.setAccessToken(self.auth_token)
+            if self.refresh_token:
+                self.smart_api.setRefreshToken(self.refresh_token)
+            if self.feed_token:
+                self.smart_api.setFeedToken(self.feed_token)
+            self.smart_api.setUserId(self.client_code)
 
-        if self.auth_token:
-            self.smart_api.setAccessToken(self.auth_token)
-        if self.refresh_token:
-            self.smart_api.setRefreshToken(self.refresh_token)
-        if self.feed_token:
-            self.smart_api.setFeedToken(self.feed_token)
-        self.smart_api.setUserId(self.client_code)
-
-        self.save_tokens()
-        return True
+            self.save_tokens()
+            return True
 
     def login_via_browser(
         self,
@@ -132,53 +135,54 @@ class AngelFNOClient:
         checks cached `tokens.json` first, then opens Angel Publisher Login and
         extracts `auth_token`, `feed_token`, `refresh_token` from the redirected URL.
         """
-        if use_cached_tokens and self.load_tokens():
+        with self._login_lock:
+            if use_cached_tokens and self.load_tokens():
+                return True
+            if not self.api_key:
+                raise ValueError("Missing Angel API key for browser login.")
+
+            login_url = f"https://smartapi.angelone.in/publisher-login?api_key={self.api_key}"
+            print("\n--- ANGEL ONE PUBLISHER LOGIN ---")
+            print(f"1. Log in via browser at:\n   {login_url}")
+            print("2. Copy the ENTIRE redirected URL from the address bar and paste it below.")
+            if open_browser and url_input_fn is None:
+                try:
+                    webbrowser.open(login_url)
+                except Exception:
+                    pass
+
+            prompter = url_input_fn or input
+            redirected_url = str(prompter("Paste the Resulting URL here: ")).strip()
+            parsed = urlparse(redirected_url)
+            params = parse_qs(parsed.query) or parse_qs(parsed.fragment)
+
+            auth_token = params.get("auth_token", [None])[0]
+            feed_token = params.get("feed_token", [None])[0]
+            refresh_token = params.get("refresh_token", [None])[0]
+            if not auth_token:
+                raise RuntimeError("Failed to extract auth_token from redirected URL.")
+
+            self.auth_token = auth_token
+            self.feed_token = feed_token
+            self.refresh_token = refresh_token
+            self.session_data = {
+                "jwtToken": self.auth_token,
+                "refreshToken": self.refresh_token,
+                "feedToken": self.feed_token,
+                "clientCode": self.client_code,
+                "savedAt": datetime.now().isoformat(),
+            }
+
+            self.smart_api.setAccessToken(self.auth_token)
+            if self.feed_token:
+                self.smart_api.setFeedToken(self.feed_token)
+            if self.refresh_token:
+                self.smart_api.setRefreshToken(self.refresh_token)
+            if self.client_code:
+                self.smart_api.setUserId(self.client_code)
+
+            self.save_tokens()
             return True
-        if not self.api_key:
-            raise ValueError("Missing Angel API key for browser login.")
-
-        login_url = f"https://smartapi.angelone.in/publisher-login?api_key={self.api_key}"
-        print("\n--- ANGEL ONE PUBLISHER LOGIN ---")
-        print(f"1. Log in via browser at:\n   {login_url}")
-        print("2. Copy the ENTIRE redirected URL from the address bar and paste it below.")
-        if open_browser and url_input_fn is None:
-            try:
-                webbrowser.open(login_url)
-            except Exception:
-                pass
-
-        prompter = url_input_fn or input
-        redirected_url = str(prompter("Paste the Resulting URL here: ")).strip()
-        parsed = urlparse(redirected_url)
-        params = parse_qs(parsed.query) or parse_qs(parsed.fragment)
-
-        auth_token = params.get("auth_token", [None])[0]
-        feed_token = params.get("feed_token", [None])[0]
-        refresh_token = params.get("refresh_token", [None])[0]
-        if not auth_token:
-            raise RuntimeError("Failed to extract auth_token from redirected URL.")
-
-        self.auth_token = auth_token
-        self.feed_token = feed_token
-        self.refresh_token = refresh_token
-        self.session_data = {
-            "jwtToken": self.auth_token,
-            "refreshToken": self.refresh_token,
-            "feedToken": self.feed_token,
-            "clientCode": self.client_code,
-            "savedAt": datetime.now().isoformat(),
-        }
-
-        self.smart_api.setAccessToken(self.auth_token)
-        if self.feed_token:
-            self.smart_api.setFeedToken(self.feed_token)
-        if self.refresh_token:
-            self.smart_api.setRefreshToken(self.refresh_token)
-        if self.client_code:
-            self.smart_api.setUserId(self.client_code)
-
-        self.save_tokens()
-        return True
 
     def login(
         self,
@@ -203,30 +207,46 @@ class AngelFNOClient:
             )
         raise ValueError(f"Unsupported login method: {method!r}. Expected 'totp' or 'browser'.")
 
-    def save_tokens(self) -> None:
-        if not self.session_data:
-            return
-        with open(self.tokens_path, "w") as f:
-            json.dump(self.session_data, f, indent=2)
-
-    def load_tokens(self) -> bool:
-        if not os.path.exists(self.tokens_path):
-            return False
+    @staticmethod
+    def inspect_tokens(tokens_path: str = "tokens.json") -> Tuple[bool, dict]:
+        if not os.path.exists(tokens_path):
+            return False, {}
         try:
-            with open(self.tokens_path, "r") as f:
+            with open(tokens_path, "r") as f:
                 data = json.load(f)
             jwt = data.get("jwtToken")
             if not jwt:
-                return False
+                return False, {}
             saved_at = data.get("savedAt")
             if saved_at:
                 try:
                     if datetime.fromisoformat(str(saved_at)).date() != datetime.now().date():
-                        return False
+                        return False, data
                 except ValueError:
                     pass
+            return True, data
+        except Exception:
+            return False, {}
+
+    def save_tokens(self) -> None:
+        with self._login_lock:
+            if not self.session_data:
+                return
+            parent = os.path.dirname(self.tokens_path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            tmp_path = f"{self.tokens_path}.tmp.{os.getpid()}.{threading.get_ident()}"
+            with open(tmp_path, "w") as f:
+                json.dump(self.session_data, f, indent=2)
+            os.replace(tmp_path, self.tokens_path)
+
+    def load_tokens(self) -> bool:
+        with self._login_lock:
+            valid, data = self.inspect_tokens(self.tokens_path)
+            if not valid:
+                return False
             self.session_data = data
-            self.auth_token = jwt
+            self.auth_token = data.get("jwtToken")
             self.refresh_token = data.get("refreshToken")
             self.feed_token = data.get("feedToken")
 
@@ -237,8 +257,6 @@ class AngelFNOClient:
                 self.smart_api.setRefreshToken(self.refresh_token)
             self.smart_api.setUserId(self.client_code)
             return True
-        except Exception:
-            return False
 
     def get_ltp(self, exchange: str, tradingsymbol: str, symboltoken: str) -> Optional[float]:
         if exchange == "NSE" and not is_valid_nifty_spot(symbol=tradingsymbol, token=symboltoken):

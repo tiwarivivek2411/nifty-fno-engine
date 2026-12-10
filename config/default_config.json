@@ -103,5 +103,11 @@
     "trades_csv": "data/paper_trades/paper_trades.csv",
     "trades_jsonl": "data/paper_trades/trades.jsonl",
     "state_json": "data/paper_trades/portfolio_state.json"
+  },
+  "totp_notifications": {
+    "morning_reminder_time": "09:00",
+    "listen_port": 5056,
+    "wait_timeout_seconds": 3600,
+    "poll_interval_seconds": 2.0
   }
 }

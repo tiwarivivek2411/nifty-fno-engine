@@ -31,7 +31,12 @@ A dedicated, standalone algorithmic trading & paper-execution engine strictly fo
 6. **Live 1-Minute / Webhooks / Month-Long Persistence (`src/webhook_server.py`, `src/paper_ledger.py`)**
    - Starting account balance: **₹10,00,000 (10 Lakh)**; persists across restarts in `portfolio_state.json`, `paper_trades.csv`, and `trades.jsonl` so you can run continuously for a month to find the best algo.
    - Live mode (`--mode live`) defaults to `ONE_MINUTE` candles, bootstraps from `09:15` (with prior-day indicator warmup + today replay), streams Angel WebSocket ticks, and exposes live status & leaderboard endpoints on `http://127.0.0.1:5055`.
-   - Endpoints: `POST /webhook/tick`, `POST /webhook/candle`, `POST /webhook/signal`, `POST /square-off`, `GET /positions`, `GET /pnl`, `GET /leaderboard`, `GET /paper-trades`.
+   - Endpoints: `POST /webhook/tick`, `POST /webhook/candle`, `POST /webhook/signal`, `POST /square-off`, `GET /positions`, `GET /pnl`, `GET /leaderboard`, `GET /paper-trades`, plus mobile TOTP auth endpoints `GET /totp`, `GET /auth/status`, `POST /auth/totp`, and `GET|POST /webhook/whatsapp`.
+
+7. **Daily Morning Phone TOTP Notification & Remote Submission (`src/totp_notifier.py`)**
+   - Supports WhatsApp (CallMeBot outbound, Meta Cloud API 2-way, Twilio WhatsApp 2-way), Telegram Bot (2-way long-polling with zero tunnel/port-forwarding needed), `ntfy.sh` push app, SMTP/Gmail, generic webhooks, and a mobile-friendly `/totp` web form.
+   - `--mode live --wait-for-totp --notify-totp` notifies your phone and waits non-blockingly for your 6-digit TOTP before running the `09:15` bootstrap.
+   - `scripts/install_morning_launchd.sh` installs a Mon–Fri 09:00 AM macOS `launchd` schedule running `--mode totp-listen --notify-totp`.
 
 ## Quick Start
 
@@ -50,6 +55,13 @@ python3 main.py --mode webhook --algo all --exec-mode all --sl-tp FIXED_15X --in
 
 # Start Angel Live WebSocket + TOTP Paper Trading from 09:15 (prompts for TOTP if --prompt-totp)
 python3 main.py --mode live --prompt-totp --algo all --exec-mode all --sl-tp FIXED_15X --interval ONE_MINUTE
+
+# Or notify your phone & wait for TOTP via Telegram / WhatsApp / mobile /totp page
+python3 main.py --mode live --wait-for-totp --notify-totp --host 0.0.0.0 --algo all --exec-mode all --sl-tp FIXED_15X
+
+# Standalone morning TOTP notification + phone listener (and optional macOS 09:00 weekday schedule)
+python3 main.py --mode totp-listen --notify-totp --host 0.0.0.0
+bash scripts/install_morning_launchd.sh
 
 # Or pass TOTP directly / use browser publisher login
 python3 main.py --mode live --totp 123456 --algo supertrend --exec-mode HEDGED_OPTION_SELL --sl-tp FIXED_15X
