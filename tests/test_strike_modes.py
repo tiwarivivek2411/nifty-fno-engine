@@ -43,6 +43,9 @@ def test_strike_offset_band_rules_across_spots():
     assert u.get_strike_by_offset(24000.0, "CE", "OTM1") == 24050.0
     assert u.get_strike_by_offset(24000.0, "CE", "ITM2") == 23900.0
     assert u.get_strike_by_offset(24000.0, "PE", "OTM2") == 23900.0
+    # Null/empty offset & option_type safely fall back to ATM
+    assert u.get_strike_by_offset(24010.0, "CE", None) == 24000.0
+    assert u.get_strike_by_offset(24010.0, "", "OTM") == 24000.0
 
 
 def test_parse_strike_offset_list():
@@ -91,13 +94,17 @@ def test_strategy_factory_and_leaderboard_strike_modes(tmp_path):
 def test_backtester_runs_atm_otm_itm_and_selects_band_strikes(tmp_path):
     cfg = _load_cfg()
     u = NiftyUniverse(lot_size=65, strike_step=50, expiry_weekday=1)
-    # Build 25 1-minute spot bars trending upward from 24000 to 24120 so supertrend/ema enters BULLISH
+    # Build 40 1-minute spot bars that dip then rally then dip so ema_crossover enters both BULLISH (CE) and BEARISH (PE)
+    spots = (
+        [24100.0 - i * 8.0 for i in range(15)]       # 24100 -> 23988 (downtrend)
+        + [23988.0 + i * 12.0 for i in range(15)]    # 23988 -> 24156 (bullish crossover -> CE)
+        + [24156.0 - i * 14.0 for i in range(15)]    # 24156 -> 23960 (bearish crossover -> PE)
+    )
     rows = []
     quotes_rows = []
     base_dt = datetime(2026, 12, 8, 9, 15)
-    for i in range(25):
+    for i, spot in enumerate(spots):
         ts = (base_dt + pd.Timedelta(minutes=i)).strftime("%Y-%m-%d %H:%M:%S")
-        spot = 24000.0 + i * 5.0
         rows.append(
             {
                 "timestamp": ts,
@@ -108,8 +115,7 @@ def test_backtester_runs_atm_otm_itm_and_selects_band_strikes(tmp_path):
                 "volume": 1000,
             }
         )
-        # Provide quotes for all strikes around 23800..24350
-        for strike in range(23800, 24400, 50):
+        for strike in range(23750, 24400, 50):
             for opt in ("CE", "PE"):
                 sym = f"NIFTY08DEC26{strike}{opt}"
                 px = max(20.0, (spot - strike + 120.0) if opt == "CE" else (strike - spot + 120.0))
@@ -119,6 +125,7 @@ def test_backtester_runs_atm_otm_itm_and_selects_band_strikes(tmp_path):
     quotes_df = pd.DataFrame(quotes_rows)
 
     bt = NiftyFNOBacktester(cfg)
+    report_dir = tmp_path / "bt"
     summary = bt.run_dataframe(
         df=spot_df,
         algo_names=["ema_crossover"],
@@ -128,10 +135,34 @@ def test_backtester_runs_atm_otm_itm_and_selects_band_strikes(tmp_path):
         strike_offsets=["ATM", "OTM", "ITM"],
         universe=u,
         quotes_df=quotes_df,
-        report_dir=str(tmp_path / "bt"),
+        report_dir=str(report_dir),
     )
     assert len(summary) == 3
     assert set(summary["strike_offset"]) == {"ATM", "OTM", "ITM"}
+    assert (summary["closed_trades"] >= 1).all(), f"Expected trades in all cohorts:\n{summary}"
+
+    for _, row in summary.iterrows():
+        key = row["strategy_key"]
+        offset = row["strike_offset"]
+        trades_df = pd.read_csv(report_dir / "trades" / f"{key}.csv")
+        entries_df = trades_df[trades_df["event_type"] == "ENTRY"]
+        assert not entries_df.empty
+        for _, trow in entries_df.iterrows():
+            entry_spot = float(trow["spot_price"])
+            strike = float(trow["strike"])
+            opt_type = str(trow["option_type"]).upper()
+            if offset == "ATM":
+                assert strike == u.get_atm_strike(entry_spot)
+            elif offset == "OTM":
+                if opt_type == "CE":
+                    assert entry_spot + 30.0 <= strike <= entry_spot + 130.0
+                else:
+                    assert entry_spot - 130.0 <= strike <= entry_spot - 30.0
+            elif offset == "ITM":
+                if opt_type == "CE":
+                    assert entry_spot - 130.0 <= strike <= entry_spot - 30.0
+                else:
+                    assert entry_spot + 30.0 <= strike <= entry_spot + 130.0
 
 
 def test_build_engines_from_args_strike_offsets():

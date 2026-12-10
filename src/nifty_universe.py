@@ -112,8 +112,8 @@ class NiftyUniverse:
         - 'ITM1', 'ITM2', 'OTM1', 'OTM2', 'OTM3', 'OTM4': step-based offsets from ATM
         """
         atm = self.get_atm_strike(spot_price)
-        opt = option_type.upper()
-        off = offset.upper().strip()
+        opt = str(option_type or "").strip().upper()
+        off = str(offset or "ATM").strip().upper()
         if off == "ATM":
             return atm
 
