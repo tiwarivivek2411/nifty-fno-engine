@@ -410,6 +410,9 @@ def test_telegram_poller_keeps_running_on_failed_totp_and_web_returns_401(tmp_pa
 def test_cli_totp_notify_mode_isolated(tmp_path, monkeypatch, capsys):
     import main as app_main
 
+    monkeypatch.setattr(app_main, "load_dotenv", lambda *a, **kw: None)
+    monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
+    monkeypatch.delenv("TELEGRAM_CHAT_ID", raising=False)
     monkeypatch.chdir(tmp_path)
     (tmp_path / "config").mkdir()
     with open("/Users/nileshtiwari/.gemini/antigravity/scratch/nifty-fno-engine/config/default_config.json") as src_f:
@@ -589,6 +592,9 @@ def test_cli_totp_listen_real_http_and_port_conflict_warning(tmp_path, monkeypat
     import urllib.request
     import main as app_main
 
+    monkeypatch.setattr(app_main, "load_dotenv", lambda *a, **kw: None)
+    monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
+    monkeypatch.delenv("TELEGRAM_CHAT_ID", raising=False)
     monkeypatch.chdir(tmp_path)
     (tmp_path / "config").mkdir()
     with open("/Users/nileshtiwari/.gemini/antigravity/scratch/nifty-fno-engine/config/default_config.json") as src_f:
@@ -689,6 +695,9 @@ def test_cli_totp_listen_real_http_and_port_conflict_warning(tmp_path, monkeypat
 def test_cli_live_wait_for_totp_overrides_totp_secret_and_respects_force_login(tmp_path, monkeypatch):
     import main as app_main
 
+    monkeypatch.setattr(app_main, "load_dotenv", lambda *a, **kw: None)
+    monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
+    monkeypatch.delenv("TELEGRAM_CHAT_ID", raising=False)
     monkeypatch.chdir(tmp_path)
     (tmp_path / "config").mkdir()
     with open("/Users/nileshtiwari/.gemini/antigravity/scratch/nifty-fno-engine/config/default_config.json") as src_f:

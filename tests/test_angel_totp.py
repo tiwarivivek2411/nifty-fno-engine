@@ -12,7 +12,7 @@ def test_totp_login_explicit_and_interactive_and_pyotp(tmp_path):
     mock_smart.generateSession.return_value = {
         "status": True,
         "data": {
-            "jwtToken": "jwt_abc",
+            "jwtToken": "Bearer jwt_abc",
             "refreshToken": "ref_xyz",
             "feedToken": "feed_123",
         },

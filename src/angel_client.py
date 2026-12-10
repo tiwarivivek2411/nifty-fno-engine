@@ -45,6 +45,15 @@ class AngelFNOClient:
         self.feed_token: Optional[str] = None
         self._login_lock = threading.RLock()
 
+    @staticmethod
+    def _normalize_jwt(token: Optional[str]) -> Optional[str]:
+        if not token:
+            return token
+        s = str(token).strip()
+        if s.lower().startswith("bearer "):
+            s = s[7:].strip()
+        return s
+
     def resolve_totp(
         self,
         totp_code: Optional[str] = None,
@@ -102,7 +111,7 @@ class AngelFNOClient:
                 raise RuntimeError(f"Angel TOTP login failed: {msg}")
 
             data = response.get("data", {})
-            self.auth_token = data.get("jwtToken")
+            self.auth_token = self._normalize_jwt(data.get("jwtToken"))
             self.refresh_token = data.get("refreshToken")
             self.feed_token = data.get("feedToken") or self.smart_api.getfeedToken()
             self.session_data = {
@@ -162,7 +171,7 @@ class AngelFNOClient:
             if not auth_token:
                 raise RuntimeError("Failed to extract auth_token from redirected URL.")
 
-            self.auth_token = auth_token
+            self.auth_token = self._normalize_jwt(auth_token)
             self.feed_token = feed_token
             self.refresh_token = refresh_token
             self.session_data = {
@@ -246,7 +255,7 @@ class AngelFNOClient:
             if not valid:
                 return False
             self.session_data = data
-            self.auth_token = data.get("jwtToken")
+            self.auth_token = self._normalize_jwt(data.get("jwtToken"))
             self.refresh_token = data.get("refreshToken")
             self.feed_token = data.get("feedToken")
 
