@@ -9,12 +9,16 @@ def _make_candles(prices, base_vol=1000.0):
     candles = []
     for i, p in enumerate(prices):
         ts = (start + timedelta(minutes=5 * i)).strftime("%Y-%m-%d %H:%M:%S")
+        prev_p = prices[i - 1] if i > 0 else p - 2.0
+        op = prev_p
+        hi = max(op, p) + 5.0
+        lo = min(op, p) - 5.0
         candles.append(
             {
                 "timestamp": ts,
-                "open": p - 2.0,
-                "high": p + 5.0,
-                "low": p - 5.0,
+                "open": op,
+                "high": hi,
+                "low": lo,
                 "close": p,
                 "volume": base_vol,
             }
@@ -22,8 +26,8 @@ def _make_candles(prices, base_vol=1000.0):
     return candles
 
 
-def test_all_10_algorithms_registered_and_safe_on_edge_cases():
-    assert len(ALGO_REGISTRY) == 10
+def test_all_20_algorithms_registered_and_safe_on_edge_cases():
+    assert len(ALGO_REGISTRY) == 20
 
     # 1. Insufficient data -> must return HOLD without error
     for name, cls in ALGO_REGISTRY.items():
@@ -49,8 +53,10 @@ def test_algorithms_emit_directional_signals_on_wave():
         prices.append(24200.0 - i * 8.0)
     for i in range(40):
         prices.append(23880.0 + i * 12.0)
+    # Sharp impulse candle for ATR breakout + engulfing
+    prices.append(prices[-1] + 45.0)
     for i in range(40):
-        prices.append(24348.0 - i * 12.0)
+        prices.append(24393.0 - i * 12.0)
 
     candles = _make_candles(prices)
     for name, cls in ALGO_REGISTRY.items():

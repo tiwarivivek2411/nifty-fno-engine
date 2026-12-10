@@ -9,6 +9,16 @@ from .macd_trend import MACDTrendAlgo
 from .vwap_intraday import VWAPTrendAlgo
 from .donchian import DonchianBreakoutAlgo
 from .orb import ORBAlgo
+from .adx_trend import ADXTrendAlgo
+from .atr_breakout import ATRBreakoutAlgo
+from .cci import CCIMomentumAlgo
+from .golden_cross import GoldenCrossAlgo
+from .mean_reversion import MeanReversionAlgo
+from .momentum import MomentumAlgo
+from .parabolic_sar import ParabolicSARAlgo
+from .price_action import PriceActionAlgo
+from .ichimoku import IchimokuAlgo
+from .williams_r import WilliamsRAlgo
 
 ALGO_REGISTRY = {
     "supertrend": SupertrendAlgo,
@@ -21,6 +31,16 @@ ALGO_REGISTRY = {
     "vwap_intraday": VWAPTrendAlgo,
     "donchian": DonchianBreakoutAlgo,
     "orb": ORBAlgo,
+    "adx_trend": ADXTrendAlgo,
+    "atr_breakout": ATRBreakoutAlgo,
+    "cci": CCIMomentumAlgo,
+    "golden_cross": GoldenCrossAlgo,
+    "mean_reversion": MeanReversionAlgo,
+    "momentum": MomentumAlgo,
+    "parabolic_sar": ParabolicSARAlgo,
+    "price_action": PriceActionAlgo,
+    "ichimoku": IchimokuAlgo,
+    "williams_r": WilliamsRAlgo,
 }
 
 __all__ = [
@@ -36,4 +56,14 @@ __all__ = [
     "VWAPTrendAlgo",
     "DonchianBreakoutAlgo",
     "ORBAlgo",
+    "ADXTrendAlgo",
+    "ATRBreakoutAlgo",
+    "CCIMomentumAlgo",
+    "GoldenCrossAlgo",
+    "MeanReversionAlgo",
+    "MomentumAlgo",
+    "ParabolicSARAlgo",
+    "PriceActionAlgo",
+    "IchimokuAlgo",
+    "WilliamsRAlgo",
 ]
