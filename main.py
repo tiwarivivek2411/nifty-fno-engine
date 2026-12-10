@@ -531,6 +531,18 @@ def main():
         )
 
         client = build_unauthenticated_angel_client_from_env(cred_config_path=args.cred_config)
+
+        # The scheduled weekday run must always request the TOTP on the phone,
+        # even when today's session is already cached in tokens.json.
+        totp_prompt_sent = False
+        if wait_remote and notify_remote and notifier.configured_channels():
+            try:
+                prompt_results = notifier.send_morning_prompt(client_code=client.client_code)
+                totp_prompt_sent = True
+                print("Morning TOTP prompt dispatched:", json.dumps(prompt_results))
+            except Exception as exc:  # never let the notification crash the engine
+                print(f"Warning: could not dispatch morning TOTP prompt: {exc}")
+
         universe = NiftyUniverse(
             lot_size=int(config["nifty"]["lot_size"]),
             strike_step=int(config["nifty"]["strike_step"]),
@@ -584,7 +596,7 @@ def main():
                 totp_event=totp_event,
                 timeout_seconds=timeout_s,
                 poll_interval=poll_s,
-                notify=notify_remote,
+                notify=notify_remote and not totp_prompt_sent,
                 ignore_cached_tokens=args.force_login,
             )
             if not ok:
