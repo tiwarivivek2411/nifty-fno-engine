@@ -3,7 +3,7 @@ from typing import Dict, List, Optional
 from .algorithms import ALGO_REGISTRY
 from .data_feed import DEFAULT_MULTI_TIMEFRAMES, parse_timeframe
 from .engine import PaperTradingEngine
-from .models import ExecutionMode
+from .models import DTEMode, ExecutionMode
 from .nifty_universe import NiftyUniverse
 from .execution_modes import QuoteProvider
 from .paper_ledger import PaperTradeLedger
@@ -12,9 +12,10 @@ from .paper_ledger import PaperTradeLedger
 class StrategyFactory:
     """
     Generates NIFTY F&O paper-trading engines across:
-    - 10 Directional Algorithms
+    - 20 Directional Algorithms
     - 3 Execution Modes (PLAIN_OPTION_BUY, HEDGED_OPTION_BUY, HEDGED_OPTION_SELL)
     - Multiple SL/TP Modes (10x-20x equity baseline + trailing/step/breakeven/ATR/signal-only)
+    - 2 DTE Modes (INCLUDE_0DTE, NO_0DTE)
     """
 
     @staticmethod
@@ -24,6 +25,33 @@ class StrategyFactory:
     @staticmethod
     def list_execution_modes() -> List[str]:
         return [m.value for m in ExecutionMode]
+
+    @staticmethod
+    def list_dte_modes() -> List[str]:
+        return [m.value for m in DTEMode]
+
+    @staticmethod
+    def parse_dte_mode_list(spec: Optional[str]) -> List[str]:
+        raw = (spec or DTEMode.INCLUDE_0DTE.value).strip().lower()
+        if raw in ("all", "both"):
+            return [m.value for m in DTEMode]
+        alias_map = {
+            "include_0dte": DTEMode.INCLUDE_0DTE.value,
+            "0dte": DTEMode.INCLUDE_0DTE.value,
+            "with_0dte": DTEMode.INCLUDE_0DTE.value,
+            "no_0dte": DTEMode.NO_0DTE.value,
+            "exclude_0dte": DTEMode.NO_0DTE.value,
+            "non_0dte": DTEMode.NO_0DTE.value,
+        }
+        out: List[str] = []
+        for part in raw.split(","):
+            p = part.strip().lower()
+            if not p:
+                continue
+            val = alias_map.get(p) or DTEMode(p.upper()).value
+            if val not in out:
+                out.append(val)
+        return out or [DTEMode.INCLUDE_0DTE.value]
 
     @staticmethod
     def list_sl_tp_presets(config: dict) -> List[str]:
@@ -48,6 +76,7 @@ class StrategyFactory:
         restore_state: bool = True,
         sync_every_bar: bool = True,
         timeframe: str = "1m",
+        dte_mode: str = DTEMode.INCLUDE_0DTE.value,
     ) -> PaperTradingEngine:
         if algo_name not in ALGO_REGISTRY:
             raise ValueError(f"Unknown algorithm {algo_name!r}. Available: {sorted(ALGO_REGISTRY.keys())}")
@@ -67,6 +96,7 @@ class StrategyFactory:
             restore_state=restore_state,
             sync_every_bar=sync_every_bar,
             timeframe=timeframe,
+            dte_mode=dte_mode,
         )
 
     @staticmethod
@@ -85,12 +115,15 @@ class StrategyFactory:
         restore_state: bool = True,
         sync_every_bar: bool = True,
         timeframes: Optional[List[str]] = None,
+        dte_modes: Optional[List[str]] = None,
     ) -> Dict[str, PaperTradingEngine]:
         algos = algo_names or list(ALGO_REGISTRY.keys())
         modes = execution_modes or [m.value for m in ExecutionMode]
         presets = sl_tp_presets or list(config.get("risk_management", {}).get("sl_tp_presets", {}).keys())
         tfs = [parse_timeframe(t)[0] for t in (timeframes or ["1m"])]
+        dtes = [DTEMode(str(d).upper()).value for d in (dte_modes or [DTEMode.INCLUDE_0DTE.value])]
         multi_tf = len(tfs) > 1
+        multi_dte = len(dtes) > 1
 
         engines: Dict[str, PaperTradingEngine] = {}
         shared_qp = quote_provider or QuoteProvider(
@@ -105,34 +138,41 @@ class StrategyFactory:
         )
         starting_bal = float(config.get("account", {}).get("starting_balance", 1_000_000.0))
 
-        for tf in tfs:
-            for a in algos:
-                for m in modes:
-                    for p in presets:
-                        key = f"{a}__{m}__{p}__{tf}" if multi_tf else f"{a}__{m}__{p}"
-                        ledger = None
-                        if isolated_ledgers:
-                            ledger = PaperTradeLedger(
-                                starting_balance=starting_bal,
-                                csv_path=f"{ledger_root}/{key}.csv",
-                                jsonl_path=f"{ledger_root}/{key}.jsonl",
-                                state_path=f"{ledger_root}/{key}_state.json",
-                                reset_on_init=reset_ledgers,
+        for dte in dtes:
+            for tf in tfs:
+                for a in algos:
+                    for m in modes:
+                        for p in presets:
+                            parts = [a, m, p]
+                            if multi_tf:
+                                parts.append(tf)
+                            if multi_dte or dte == DTEMode.NO_0DTE.value:
+                                parts.append(dte)
+                            key = "__".join(parts)
+                            ledger = None
+                            if isolated_ledgers:
+                                ledger = PaperTradeLedger(
+                                    starting_balance=starting_bal,
+                                    csv_path=f"{ledger_root}/{key}.csv",
+                                    jsonl_path=f"{ledger_root}/{key}.jsonl",
+                                    state_path=f"{ledger_root}/{key}_state.json",
+                                    reset_on_init=reset_ledgers,
+                                )
+                            engines[key] = StrategyFactory.build_engine(
+                                algo_name=a,
+                                execution_mode=m,
+                                sl_tp_preset=p,
+                                config=config,
+                                universe=shared_universe,
+                                quote_provider=shared_qp,
+                                ledger=ledger,
+                                angel_client=angel_client,
+                                strike_offset=strike_offset,
+                                restore_state=restore_state and not reset_ledgers,
+                                sync_every_bar=sync_every_bar,
+                                timeframe=tf,
+                                dte_mode=dte,
                             )
-                        engines[key] = StrategyFactory.build_engine(
-                            algo_name=a,
-                            execution_mode=m,
-                            sl_tp_preset=p,
-                            config=config,
-                            universe=shared_universe,
-                            quote_provider=shared_qp,
-                            ledger=ledger,
-                            angel_client=angel_client,
-                            strike_offset=strike_offset,
-                            restore_state=restore_state and not reset_ledgers,
-                            sync_every_bar=sync_every_bar,
-                            timeframe=tf,
-                        )
         return engines
 
     @staticmethod
@@ -149,6 +189,7 @@ class StrategyFactory:
                     "execution_mode": s["execution_mode"],
                     "sl_tp_preset": s["sl_tp_preset"],
                     "timeframe": s.get("timeframe", "1m"),
+                    "dte_mode": s.get("dte_mode", DTEMode.INCLUDE_0DTE.value),
                     "account_value": s["account_value"],
                     "realized_pnl": s["realized_pnl"],
                     "unrealized_pnl": s["unrealized_pnl"],

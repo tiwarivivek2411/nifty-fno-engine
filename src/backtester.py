@@ -44,10 +44,12 @@ class NiftyFNOBacktester:
         to_date: str,
         interval: str = "ONE_MINUTE",
         strike_steps: int = 8,
+        expiries_count: int = 2,
     ) -> QuoteProvider:
         """
         Fetches real historical NIFTY NFO option candles from Angel SmartAPI for active contracts
-        covering the observed spot range. Returns a populated `QuoteProvider`.
+        covering the observed spot range across the nearest `expiries_count` expiries.
+        Returns a populated `QuoteProvider`.
         """
         qp = QuoteProvider(angel_client=angel_client, candle_interval=interval)
         if spot_df is None or spot_df.empty or not universe.contracts:
@@ -58,7 +60,15 @@ class NiftyFNOBacktester:
         mid_spot = (min_spot + max_spot) / 2.0
         half_range_steps = max(strike_steps, int(round((max_spot - min_spot) / max(universe.strike_step, 1))) + 4)
 
-        contracts = universe.get_option_chain_contracts(mid_spot, steps=half_range_steps)
+        active_expiries = universe._active_expiries()[:max(1, expiries_count)]
+        contracts = []
+        seen_tokens = set()
+        for exp in active_expiries:
+            for c in universe.get_option_chain_contracts(mid_spot, steps=half_range_steps, expiry=exp):
+                if str(c.token) not in seen_tokens:
+                    seen_tokens.add(str(c.token))
+                    contracts.append(c)
+
         loaded_contracts = 0
         for c in contracts:
             if str(c.token).startswith("SYN_"):
@@ -92,6 +102,7 @@ class NiftyFNOBacktester:
         execution_modes: Optional[List[str]] = None,
         sl_tp_presets: Optional[List[str]] = None,
         timeframes: Optional[List[str]] = None,
+        dte_modes: Optional[List[str]] = None,
         report_dir: str = "backtest_reports",
         universe: Optional[NiftyUniverse] = None,
         quote_provider: Optional[QuoteProvider] = None,
@@ -118,6 +129,7 @@ class NiftyFNOBacktester:
             execution_modes=execution_modes,
             sl_tp_presets=sl_tp_presets,
             timeframes=tfs,
+            dte_modes=dte_modes,
             universe=universe,
             quote_provider=qp,
             angel_client=angel_client,
@@ -163,6 +175,7 @@ class NiftyFNOBacktester:
                     "execution_mode": s["execution_mode"],
                     "sl_tp_preset": s["sl_tp_preset"],
                     "timeframe": s.get("timeframe", "1m"),
+                    "dte_mode": s.get("dte_mode", "INCLUDE_0DTE"),
                     "starting_balance": s["starting_balance"],
                     "final_balance": s["account_value"],
                     "realized_pnl": s["realized_pnl"],
@@ -190,6 +203,7 @@ class NiftyFNOBacktester:
         algo_names: Optional[List[str]] = None,
         execution_modes: Optional[List[str]] = None,
         sl_tp_presets: Optional[List[str]] = None,
+        dte_modes: Optional[List[str]] = None,
         report_dir: str = "backtest_reports",
     ) -> pd.DataFrame:
         tfs = [parse_timeframe(t)[0] for t in (timeframes or ["1m"])]
@@ -215,6 +229,7 @@ class NiftyFNOBacktester:
             execution_modes=execution_modes,
             sl_tp_presets=sl_tp_presets,
             timeframes=tfs,
+            dte_modes=dte_modes,
             report_dir=report_dir,
             universe=universe,
             quote_provider=qp,

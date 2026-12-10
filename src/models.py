@@ -10,6 +10,11 @@ class ExecutionMode(str, Enum):
     HEDGED_OPTION_SELL = "HEDGED_OPTION_SELL"
 
 
+class DTEMode(str, Enum):
+    INCLUDE_0DTE = "INCLUDE_0DTE"
+    NO_0DTE = "NO_0DTE"
+
+
 class SLTPMode(str, Enum):
     FIXED_PCT = "FIXED_PCT"
     TRAILING_SL = "TRAILING_SL"

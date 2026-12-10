@@ -7,6 +7,7 @@ from .algorithms.base import BaseAlgorithm
 from .data_feed import parse_timeframe
 from .execution_modes import ExecutionPlanBuilder, MissingOptionQuoteError, QuoteProvider
 from .models import (
+    DTEMode,
     ExecutionMode,
     OptionContract,
     OrderLeg,
@@ -47,6 +48,7 @@ class PaperTradingEngine:
         restore_state: bool = True,
         sync_every_bar: bool = True,
         timeframe: str = "1m",
+        dte_mode: str = DTEMode.INCLUDE_0DTE.value,
     ):
         self.algorithm = algorithm
         self.execution_mode = (
@@ -62,6 +64,10 @@ class PaperTradingEngine:
         self.restore_state = restore_state
         self.sync_every_bar = sync_every_bar
         self.timeframe = parse_timeframe(timeframe)[0]
+        self.dte_mode = (
+            dte_mode if isinstance(dte_mode, DTEMode) else DTEMode(str(dte_mode).upper())
+        )
+        self.min_dte = 1 if self.dte_mode == DTEMode.NO_0DTE else 0
 
         nifty_cfg = config.get("nifty", {})
         self.universe = universe or NiftyUniverse(
@@ -163,12 +169,24 @@ class PaperTradingEngine:
                 exp_dt = NiftyUniverse.parse_expiry_date(leg.contract.expiry)
                 if exp_dt is not None and exp_dt.date() == current_dt.date():
                     return True
+            return False
         if self.universe.expiries:
-            nearest_dt = NiftyUniverse.parse_expiry_date(self.universe.expiries[0])
-            if nearest_dt is not None:
-                return nearest_dt.date() == current_dt.date()
+            active_exps = self.universe._active_expiries(current_dt, min_dte=self.min_dte)
+            if active_exps:
+                nearest_dt = NiftyUniverse.parse_expiry_date(active_exps[0])
+                if nearest_dt is not None:
+                    return nearest_dt.date() == current_dt.date()
+        if self.dte_mode == DTEMode.NO_0DTE:
+            return False
         exp_weekday = int(self.config.get("nifty", {}).get("expiry_weekday", 3))
         return current_dt.weekday() == exp_weekday
+
+    def _is_zero_dte_position(self, pos: Position, current_dt: datetime) -> bool:
+        for leg in pos.legs:
+            exp_dt = NiftyUniverse.parse_expiry_date(leg.contract.expiry)
+            if exp_dt is not None and exp_dt.date() <= current_dt.date():
+                return True
+        return False
 
     def _position_expired(self, pos: Position, current_dt: datetime) -> bool:
         for leg in pos.legs:
@@ -200,9 +218,15 @@ class PaperTradingEngine:
                 closed_now.append(pos)
                 continue
 
-            # 2. Check Auto Square-off (15:15 on expiry day or already-expired contract)
+            # 2. If NO_0DTE mode, exit any open position whose contract has reached 0 DTE
+            if self.dte_mode == DTEMode.NO_0DTE and self._is_zero_dte_position(pos, current_dt):
+                self._close_position(pos, ts_str, "NO_0DTE_ROLL_EXIT")
+                closed_now.append(pos)
+                continue
+
+            # 3. Check Auto Square-off (15:15 on expiry day or already-expired contract)
             pos_cutoff = self._is_expiry_cutoff(current_dt, pos=pos)
-            if self.auto_square_off and (global_cutoff or pos_cutoff or self._position_expired(pos, current_dt)):
+            if self.auto_square_off and (pos_cutoff or self._position_expired(pos, current_dt)):
                 self._close_position(pos, ts_str, "AUTO_SQUARE_OFF_EXPIRY")
                 closed_now.append(pos)
 
@@ -360,6 +384,7 @@ class PaperTradingEngine:
                 hedge_width_steps=self.hedge_width_steps,
                 current_dt=current_dt,
                 expiry=expiry,
+                min_dte=self.min_dte,
             )
         except MissingOptionQuoteError as exc:
             self.rejected_trades.append(
@@ -371,6 +396,20 @@ class PaperTradingEngine:
                 }
             )
             return None
+
+        if self.dte_mode == DTEMode.NO_0DTE:
+            for ls in spec.get("leg_specs", []):
+                exp_dt = NiftyUniverse.parse_expiry_date(ls["contract"].expiry)
+                if exp_dt is not None and exp_dt.date() <= current_dt.date():
+                    self.rejected_trades.append(
+                        {
+                            "timestamp": ts_str,
+                            "algo": self.algorithm.name,
+                            "mode": self.execution_mode.value,
+                            "reason": f"NO_0DTE mode blocked 0 DTE contract {ls['contract'].symbol}",
+                        }
+                    )
+                    return None
 
         sizing = self.risk_manager.calculate_lots(
             cost_or_margin_per_lot=spec["cost_per_lot"],
@@ -479,6 +518,7 @@ class PaperTradingEngine:
                 "execution_mode": self.execution_mode.value,
                 "sl_tp_preset": self.sl_tp_preset,
                 "timeframe": self.timeframe,
+                "dte_mode": self.dte_mode.value,
                 "starting_balance": self.starting_balance,
                 "account_value": self.account_value,
                 "available_margin": self.available_margin,
@@ -558,6 +598,7 @@ class PaperTradingEngine:
             or state.get("execution_mode") != self.execution_mode.value
             or state.get("sl_tp_preset") != self.sl_tp_preset
             or (state.get("timeframe") and state.get("timeframe") != self.timeframe)
+            or (state.get("dte_mode") and state.get("dte_mode") != self.dte_mode.value)
         ):
             return
         try:

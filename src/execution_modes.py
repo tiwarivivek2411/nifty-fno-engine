@@ -53,9 +53,9 @@ class QuoteProvider:
                 mapping[ts] = px
                 mapping[ts[:16]] = px
         if symbol:
-            self.historical_series[symbol.upper()] = mapping
+            self.historical_series.setdefault(symbol.upper(), {}).update(mapping)
         if token:
-            self.historical_series[str(token).upper()] = mapping
+            self.historical_series.setdefault(str(token).upper(), {}).update(mapping)
         return len(mapping)
 
     def _lookup_historical(self, sym_key: str, tok_key: str, current_dt: Optional[datetime]) -> Optional[float]:
@@ -93,24 +93,26 @@ class QuoteProvider:
 
         if allow_api and self.angel_client and getattr(self.angel_client, "session_data", None):
             if not str(contract.token).startswith("SYN_"):
-                if current_dt is not None and (sym_key not in self._fetched_history_keys):
-                    self._fetched_history_keys.add(sym_key)
-                    try:
-                        day_str = current_dt.strftime("%Y-%m-%d")
-                        df = self.angel_client.fetch_historical_data(
-                            token=str(contract.token),
-                            interval=self.candle_interval,
-                            from_date=f"{day_str} 09:15",
-                            to_date=f"{day_str} 15:30",
-                            exchange=contract.exchange,
-                            tradingsymbol=contract.symbol,
-                        )
-                        self.load_option_candles(contract.symbol, str(contract.token), df)
-                        hist_px = self._lookup_historical(sym_key, tok_key, current_dt)
-                        if hist_px is not None and hist_px > 0:
-                            return hist_px
-                    except Exception:
-                        pass
+                if current_dt is not None:
+                    day_str = current_dt.strftime("%Y-%m-%d")
+                    fetch_key = f"{sym_key}:{day_str}"
+                    if fetch_key not in self._fetched_history_keys:
+                        self._fetched_history_keys.add(fetch_key)
+                        try:
+                            df = self.angel_client.fetch_historical_data(
+                                token=str(contract.token),
+                                interval=self.candle_interval,
+                                from_date=f"{day_str} 09:15",
+                                to_date=f"{day_str} 15:30",
+                                exchange=contract.exchange,
+                                tradingsymbol=contract.symbol,
+                            )
+                            self.load_option_candles(contract.symbol, str(contract.token), df)
+                            hist_px = self._lookup_historical(sym_key, tok_key, current_dt)
+                            if hist_px is not None and hist_px > 0:
+                                return hist_px
+                        except Exception:
+                            pass
                 try:
                     ltp = self.angel_client.get_ltp(
                         contract.exchange, contract.symbol, contract.token
@@ -171,6 +173,7 @@ class ExecutionPlanBuilder:
         hedge_width_steps: Optional[int] = None,
         current_dt: Optional[datetime] = None,
         expiry: Optional[str] = None,
+        min_dte: int = 0,
     ) -> dict:
         if bias not in ("BULLISH", "BEARISH"):
             raise ValueError(f"Unsupported directional bias: {bias}")
@@ -181,7 +184,7 @@ class ExecutionPlanBuilder:
         if execution_mode == ExecutionMode.PLAIN_OPTION_BUY:
             opt_type = "CE" if bias == "BULLISH" else "PE"
             main_contract = self.universe.resolve_option_contract(
-                spot_price, opt_type, strike_offset=strike_offset, expiry=expiry, ref_date=current_dt
+                spot_price, opt_type, strike_offset=strike_offset, expiry=expiry, ref_date=current_dt, min_dte=min_dte
             )
             price = self._require_price(main_contract, spot_price, current_dt)
             lot = main_contract.lot_size
@@ -210,7 +213,7 @@ class ExecutionPlanBuilder:
             # Bull Call Spread (Bullish) or Bear Put Spread (Bearish)
             opt_type = "CE" if bias == "BULLISH" else "PE"
             long_contract = self.universe.resolve_option_contract(
-                spot_price, opt_type, strike_offset=strike_offset, expiry=expiry, ref_date=current_dt
+                spot_price, opt_type, strike_offset=strike_offset, expiry=expiry, ref_date=current_dt, min_dte=min_dte
             )
             short_strike = (
                 long_contract.strike + steps * step_pts
@@ -223,6 +226,7 @@ class ExecutionPlanBuilder:
                 explicit_strike=short_strike,
                 expiry=expiry or long_contract.expiry,
                 ref_date=current_dt,
+                min_dte=min_dte,
             )
             long_price = self._require_price(long_contract, spot_price, current_dt)
             short_price = self._require_price(short_contract, spot_price, current_dt)
@@ -281,7 +285,7 @@ class ExecutionPlanBuilder:
             opt_type = "PE" if bias == "BULLISH" else "CE"
             sell_offset = "ATM" if strike_offset == "ATM" else strike_offset
             short_contract = self.universe.resolve_option_contract(
-                spot_price, opt_type, strike_offset=sell_offset, expiry=expiry, ref_date=current_dt
+                spot_price, opt_type, strike_offset=sell_offset, expiry=expiry, ref_date=current_dt, min_dte=min_dte
             )
             hedge_strike = (
                 short_contract.strike - steps * step_pts
@@ -294,6 +298,7 @@ class ExecutionPlanBuilder:
                 explicit_strike=hedge_strike,
                 expiry=expiry or short_contract.expiry,
                 ref_date=current_dt,
+                min_dte=min_dte,
             )
             long_price = self._require_price(long_hedge_contract, spot_price, current_dt)
             short_price = self._require_price(short_contract, spot_price, current_dt)

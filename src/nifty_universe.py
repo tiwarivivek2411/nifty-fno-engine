@@ -125,9 +125,11 @@ class NiftyUniverse:
             return atm + delta if kind == "ITM" else atm - delta
         return atm
 
-    def get_nearest_expiry_date(self, ref_date: Optional[datetime] = None) -> datetime:
+    def get_nearest_expiry_date(self, ref_date: Optional[datetime] = None, min_dte: int = 0) -> datetime:
         dt = ref_date or datetime.now()
         days_ahead = (self.expiry_weekday - dt.weekday()) % 7
+        if days_ahead < min_dte:
+            days_ahead += 7
         expiry_dt = dt + timedelta(days=days_ahead)
         return expiry_dt.replace(hour=15, minute=30, second=0, microsecond=0)
 
@@ -147,7 +149,7 @@ class NiftyUniverse:
         return None
 
     def _normalize_expiry(
-        self, expiry: Optional[str] = None, ref_date: Optional[datetime] = None
+        self, expiry: Optional[str] = None, ref_date: Optional[datetime] = None, min_dte: int = 0
     ) -> Tuple[str, str]:
         """Returns (symbol_expiry_DDMMMYY, full_expiry_DDMMMYYYY)."""
         if expiry:
@@ -156,7 +158,7 @@ class NiftyUniverse:
                 return parsed.strftime("%d%b%y").upper(), parsed.strftime("%d%b%Y").upper()
             up = str(expiry).strip().upper()
             return up, up
-        exp_dt = self.get_nearest_expiry_date(ref_date)
+        exp_dt = self.get_nearest_expiry_date(ref_date, min_dte=min_dte)
         return exp_dt.strftime("%d%b%y").upper(), exp_dt.strftime("%d%b%Y").upper()
 
     def load_from_records(self, records: List[dict]) -> int:
@@ -237,6 +239,7 @@ class NiftyUniverse:
         steps: int = 6,
         expiry: Optional[str] = None,
         ref_date: Optional[datetime] = None,
+        min_dte: int = 0,
     ) -> List[OptionContract]:
         """Returns ATM +/- `steps` NIFTY CE and PE contracts for WebSocket subscription or NFO history fetch."""
         atm = self.get_atm_strike(spot_price)
@@ -251,6 +254,7 @@ class NiftyUniverse:
                     explicit_strike=strike,
                     expiry=expiry,
                     ref_date=ref_date,
+                    min_dte=min_dte,
                 )
                 if c.symbol not in seen:
                     seen.add(c.symbol)
@@ -293,6 +297,7 @@ class NiftyUniverse:
         expiry: Optional[str] = None,
         ref_date: Optional[datetime] = None,
         explicit_strike: Optional[float] = None,
+        min_dte: int = 0,
     ) -> OptionContract:
         opt_type = option_type.upper()
         strike = (
@@ -304,10 +309,10 @@ class NiftyUniverse:
         # Try loaded Angel ScripMaster first
         if self.contracts:
             if expiry:
-                sym_exp, full_exp = self._normalize_expiry(expiry, ref_date)
+                sym_exp, full_exp = self._normalize_expiry(expiry, ref_date, min_dte=min_dte)
                 target_expiries = list(dict.fromkeys([expiry.upper(), full_exp, sym_exp]))
             else:
-                target_expiries = self._active_expiries(ref_date)
+                target_expiries = self._active_expiries(ref_date, min_dte=min_dte)
 
             for exp in target_expiries:
                 exp_dt_target = self.parse_expiry_date(exp)
@@ -320,13 +325,19 @@ class NiftyUniverse:
                         c_dt = self.parse_expiry_date(c.expiry)
                         if c_dt is not None and c_dt.date() == exp_dt_target.date():
                             return c
-            # Fallback match any nearest expiry with matching strike & type
+            # Fallback match any nearest expiry respecting min_dte if possible
+            ref_d = (ref_date or datetime.now()).date()
+            for c in self.contracts.values():
+                if c.option_type == opt_type and abs(c.strike - strike) < 0.01:
+                    c_dt = self.parse_expiry_date(c.expiry)
+                    if c_dt is None or (c_dt.date() - ref_d).days >= min_dte:
+                        return c
             for c in self.contracts.values():
                 if c.option_type == opt_type and abs(c.strike - strike) < 0.01:
                     return c
 
         # Deterministic synthetic contract for paper/backtest without scrip master
-        sym_exp, full_exp = self._normalize_expiry(expiry, ref_date)
+        sym_exp, full_exp = self._normalize_expiry(expiry, ref_date, min_dte=min_dte)
         strike_int = int(round(strike))
         sym = f"NIFTY{sym_exp}{strike_int}{opt_type}"
         syn_token = f"SYN_{sym_exp}_{strike_int}_{opt_type}"
@@ -341,16 +352,11 @@ class NiftyUniverse:
             underlying="NIFTY",
         )
 
-    def _active_expiries(self, ref_date: Optional[datetime] = None) -> List[str]:
+    def _active_expiries(self, ref_date: Optional[datetime] = None, min_dte: int = 0) -> List[str]:
         ref = (ref_date or datetime.now()).date()
         valid = []
         for exp in self.expiries:
-            for fmt in ("%d%b%Y", "%d%b%y"):
-                try:
-                    dt = datetime.strptime(exp, fmt).date()
-                    if dt >= ref:
-                        valid.append(exp)
-                    break
-                except ValueError:
-                    pass
+            dt = self.parse_expiry_date(exp)
+            if dt is not None and (dt.date() - ref).days >= min_dte:
+                valid.append(exp)
         return valid or self.expiries

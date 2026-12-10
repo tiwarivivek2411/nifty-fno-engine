@@ -129,8 +129,9 @@ def build_engines_from_args(args, config: dict, angel_client=None, universe=None
     )
     raw_interval = args.interval or config.get("webhook", {}).get("interval", "ONE_MINUTE")
     timeframes = parse_timeframe_list(raw_interval)
+    dte_modes = StrategyFactory.parse_dte_mode_list(getattr(args, "dte_mode", "INCLUDE_0DTE"))
 
-    if len(algos) == 1 and len(modes) == 1 and len(presets) == 1 and len(timeframes) == 1:
+    if len(algos) == 1 and len(modes) == 1 and len(presets) == 1 and len(timeframes) == 1 and len(dte_modes) == 1:
         eng = StrategyFactory.build_engine(
             algo_name=algos[0],
             execution_mode=modes[0],
@@ -141,8 +142,12 @@ def build_engines_from_args(args, config: dict, angel_client=None, universe=None
             strike_offset=args.strike_offset,
             restore_state=True,
             timeframe=timeframes[0],
+            dte_mode=dte_modes[0],
         )
-        return {f"{algos[0]}__{modes[0]}__{presets[0]}": eng}
+        key = f"{algos[0]}__{modes[0]}__{presets[0]}"
+        if dte_modes[0] == "NO_0DTE":
+            key = f"{key}__NO_0DTE"
+        return {key: eng}
 
     return StrategyFactory.generate_matrix(
         config=config,
@@ -150,6 +155,7 @@ def build_engines_from_args(args, config: dict, angel_client=None, universe=None
         execution_modes=modes,
         sl_tp_presets=presets,
         timeframes=timeframes,
+        dte_modes=dte_modes,
         universe=universe,
         angel_client=angel_client,
         isolated_ledgers=True,
@@ -292,6 +298,11 @@ def main():
         help="PLAIN_OPTION_BUY | HEDGED_OPTION_BUY | HEDGED_OPTION_SELL | all",
     )
     parser.add_argument("--sl-tp", default="FIXED_15X", help="SL/TP preset or 'all'")
+    parser.add_argument(
+        "--dte-mode",
+        default="INCLUDE_0DTE",
+        help="INCLUDE_0DTE (includes 0 DTE) | NO_0DTE (never trades 0 DTE) | all (runs both cohorts)",
+    )
     parser.add_argument("--strike-offset", default="ATM")
     parser.add_argument("--totp", default=None, help="6-digit Angel One TOTP")
     parser.add_argument(
@@ -347,8 +358,10 @@ def main():
     totp_cfg = config.get("totp_notifications", {})
 
     if args.mode == "list-algos":
-        print("Algorithms (10):", StrategyFactory.list_algorithms())
+        algos = StrategyFactory.list_algorithms()
+        print(f"Algorithms ({len(algos)}):", algos)
         print("Execution Modes (3):", StrategyFactory.list_execution_modes())
+        print("DTE Modes (2):", StrategyFactory.list_dte_modes())
         print("SL/TP Presets (10x-20x):", StrategyFactory.list_sl_tp_presets(config))
         print("Timeframes:", StrategyFactory.list_timeframes(), "(plus 10s, 15s, 30m, 1h, or 'all')")
         return
@@ -447,6 +460,7 @@ def main():
         algos = StrategyFactory.list_algorithms() if args.algo == "all" else [args.algo]
         modes = StrategyFactory.list_execution_modes() if args.exec_mode == "all" else [args.exec_mode]
         presets = StrategyFactory.list_sl_tp_presets(config) if args.sl_tp == "all" else [args.sl_tp]
+        dte_modes = StrategyFactory.parse_dte_mode_list(args.dte_mode)
         if args.csv:
             df = pd.read_csv(args.csv)
             q_df = pd.read_csv(args.quotes_csv) if args.quotes_csv else None
@@ -456,6 +470,7 @@ def main():
                 execution_modes=modes,
                 sl_tp_presets=presets,
                 timeframes=timeframes,
+                dte_modes=dte_modes,
                 quotes_df=q_df,
             )
         else:
@@ -481,6 +496,7 @@ def main():
                 algo_names=algos,
                 execution_modes=modes,
                 sl_tp_presets=presets,
+                dte_modes=dte_modes,
             )
         print(summary.head(20).to_string(index=False))
         return
