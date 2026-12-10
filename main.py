@@ -471,9 +471,9 @@ def main():
 
     if args.mode == "backtest":
         bt = NiftyFNOBacktester(config)
-        algos = StrategyFactory.list_algorithms() if args.algo == "all" else [args.algo]
-        modes = StrategyFactory.list_execution_modes() if args.exec_mode == "all" else [args.exec_mode]
-        presets = StrategyFactory.list_sl_tp_presets(config) if args.sl_tp == "all" else [args.sl_tp]
+        algos = _split_csv_arg(args.algo, StrategyFactory.list_algorithms())
+        modes = _split_csv_arg(args.exec_mode, StrategyFactory.list_execution_modes())
+        presets = _split_csv_arg(args.sl_tp, StrategyFactory.list_sl_tp_presets(config))
         dte_modes = StrategyFactory.parse_dte_mode_list(args.dte_mode)
         strike_offsets = StrategyFactory.parse_strike_offset_list(args.strike_offset)
         if args.csv:
