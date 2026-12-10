@@ -159,8 +159,9 @@ def test_browser_login_and_force_totp_prompt_and_equity_repo_env_aliases(tmp_pat
     assert client_b.feed_token == "b_feed"
 
     # Equity repo env aliases (SMART_API_KEY, CLIENT_CODE, CLIENT_PASSWORD, TOTP_SECRET)
-    from main import load_angel_credentials
+    import main as app_main
 
+    monkeypatch.setattr(app_main, "load_dotenv", lambda *a, **kw: None)
     monkeypatch.delenv("ANGEL_API_KEY", raising=False)
     monkeypatch.delenv("ANGEL_CLIENT_CODE", raising=False)
     monkeypatch.delenv("ANGEL_PASSWORD", raising=False)
@@ -169,7 +170,7 @@ def test_browser_login_and_force_totp_prompt_and_equity_repo_env_aliases(tmp_pat
     monkeypatch.setenv("CLIENT_CODE", "DDVU070")
     monkeypatch.setenv("CLIENT_PASSWORD", "pass123")
     monkeypatch.setenv("TOTP_SECRET", "JBSWY3DPEHPK3PXP")
-    creds = load_angel_credentials(cred_config_path=str(tmp_path / "missing.json"))
+    creds = app_main.load_angel_credentials(cred_config_path=str(tmp_path / "missing.json"))
     assert creds == {
         "api_key": "smart_k",
         "client_code": "DDVU070",

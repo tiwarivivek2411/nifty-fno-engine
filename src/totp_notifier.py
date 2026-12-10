@@ -76,7 +76,14 @@ def parse_whatsapp_inbound(
         sender = str(form_data.get("From", "")).strip()
         body = str(form_data.get("Body", "")).strip()
     elif isinstance(json_payload, dict) and json_payload:
-        if "entry" in json_payload:
+        if "message" in json_payload and isinstance(json_payload["message"], dict):
+            msg_obj = json_payload["message"]
+            ch_id = msg_obj.get("channel_identity") or {}
+            sender = str(ch_id.get("identity") or "").strip()
+            cm = msg_obj.get("contact_message") or {}
+            tm = cm.get("text_message") or {}
+            body = str(tm.get("text") or "").strip()
+        elif "entry" in json_payload:
             entries = json_payload.get("entry") or []
             for entry in entries:
                 for change in entry.get("changes") or []:
@@ -152,6 +159,14 @@ class TotpNotificationConfig:
     smtp_user: str = ""
     smtp_pass: str = ""
     notify_email_to: str = ""
+    # Sinch Conversation API (WhatsApp / SMS / RCS)
+    sinch_project_id: str = ""
+    sinch_key_id: str = ""
+    sinch_key_secret: str = ""
+    sinch_app_id: str = ""
+    sinch_region: str = "us"
+    sinch_to_phone: str = ""
+    sinch_channels: str = "WHATSAPP,SMS"
     # Optional macOS Notification Center alert
     macos_notify: bool = False
 
@@ -182,7 +197,15 @@ class TotpNotificationConfig:
             smtp_user=os.getenv("SMTP_USER", "").strip(),
             smtp_pass=os.getenv("SMTP_PASS", "").strip(),
             notify_email_to=os.getenv("NOTIFY_EMAIL_TO", "").strip(),
-            macos_notify=os.getenv("MACOS_NOTIFY", "").strip().lower() in {"1", "true", "yes", "on"},
+            sinch_project_id=(os.getenv("SINCH_PROJECT_ID") or os.getenv("PROJECT_ID") or "").strip(),
+            sinch_key_id=(os.getenv("SINCH_KEY_ID") or os.getenv("KEY_ID") or "").strip(),
+            sinch_key_secret=(os.getenv("SINCH_KEY_SECRET") or os.getenv("KEY_SECRET") or "").strip(),
+            sinch_app_id=(os.getenv("SINCH_CONVERSATION_APP_ID") or os.getenv("CONVERSATION_APP_ID") or "").strip(),
+            sinch_region=(os.getenv("SINCH_CONVERSATION_REGION") or os.getenv("CONVERSATION_REGION") or "us").strip(),
+            sinch_to_phone=(os.getenv("SINCH_TO_PHONE") or "").strip(),
+            sinch_channels=(os.getenv("SINCH_CHANNELS") or "WHATSAPP,SMS").strip(),
+            macos_notify=(os.getenv("TOTP_MACOS_NOTIFY") or os.getenv("MACOS_NOTIFY") or "").strip().lower()
+            in {"1", "true", "yes", "on"},
         )
 
     def effective_whatsapp_allowed_from(self) -> str:
@@ -196,6 +219,7 @@ class TotpNotificationConfig:
             self.whatsapp_to,
             self.twilio_whatsapp_to,
             self.whatsapp_callmebot_phone,
+            self.sinch_to_phone,
         ]
         seen = []
         for c in candidates:
@@ -247,6 +271,14 @@ class TotpNotifier:
             channels.append("webhook")
         if c.smtp_user and c.smtp_pass and (c.notify_email_to or c.smtp_user):
             channels.append("email")
+        if (
+            c.sinch_project_id
+            and c.sinch_key_id
+            and c.sinch_key_secret
+            and c.sinch_app_id
+            and (c.sinch_to_phone or c.whatsapp_callmebot_phone or c.whatsapp_to)
+        ):
+            channels.append("sinch")
         if c.macos_notify and platform.system() == "Darwin":
             channels.append("macos")
         return channels
@@ -268,7 +300,7 @@ class TotpNotifier:
         two_way = []
         if "telegram" in self.configured_channels():
             two_way.append("reply here on Telegram with the 6-digit code")
-        if any(ch in self.configured_channels() for ch in ("whatsapp_cloud", "twilio_whatsapp")):
+        if any(ch in self.configured_channels() for ch in ("whatsapp_cloud", "twilio_whatsapp", "sinch")):
             two_way.append("reply here on WhatsApp with the 6-digit code")
         totp_url = self.build_totp_url()
         if totp_url:
@@ -312,6 +344,8 @@ class TotpNotifier:
                     results[ch] = self._send_webhook(title=title, message=message, click_url=click_url)
                 elif ch == "email":
                     results[ch] = self._send_email(subject=title, message=message)
+                elif ch == "sinch":
+                    results[ch] = self._send_sinch(message)
                 elif ch == "macos":
                     results[ch] = self._send_macos_notification(title=title, message=message)
             except Exception as exc:
@@ -433,6 +467,55 @@ class TotpNotifier:
             server.login(self.config.smtp_user, self.config.smtp_pass)
             server.send_message(msg)
         return {"ok": True, "to": to_addr}
+
+    def _send_sinch(self, message: str) -> dict:
+        c = self.config
+        token_resp = self.http.post(
+            "https://auth.sinch.com/oauth2/token",
+            data={"grant_type": "client_credentials"},
+            auth=(c.sinch_key_id, c.sinch_key_secret),
+            timeout=self.timeout,
+        )
+        tok_res = self._http_result(token_resp)
+        if not tok_res["ok"]:
+            return tok_res
+        access_token = (token_resp.json() if hasattr(token_resp, "json") else {}).get("access_token")
+        if not access_token:
+            return {"ok": False, "error": "Sinch OAuth2 response missing access_token"}
+
+        raw_to = c.sinch_to_phone or c.whatsapp_callmebot_phone or c.whatsapp_to
+        digits = normalize_phone(raw_to)
+        e164 = f"+{digits}" if not raw_to.strip().startswith("+") else raw_to.strip()
+        if len(digits) == 10:
+            e164 = f"+91{digits}"
+
+        ch_list = [ch.strip().upper() for ch in c.sinch_channels.split(",") if ch.strip()] or ["WHATSAPP", "SMS"]
+        identities = [
+            {
+                "channel": ch,
+                "identity": digits if ch == "WHATSAPP" else e164,
+            }
+            for ch in ch_list
+        ]
+        url = (
+            f"https://{c.sinch_region}.conversation.api.sinch.com/v1/projects/"
+            f"{c.sinch_project_id}/messages:send"
+        )
+        payload = {
+            "app_id": c.sinch_app_id,
+            "recipient": {"identified_by": {"channel_identities": identities}},
+            "message": {"text_message": {"text": message}},
+        }
+        resp = self.http.post(
+            url,
+            json=payload,
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "Content-Type": "application/json",
+            },
+            timeout=self.timeout,
+        )
+        return self._http_result(resp)
 
     def _send_macos_notification(self, title: str, message: str) -> dict:
         safe_title = title.replace('"', '\\"')

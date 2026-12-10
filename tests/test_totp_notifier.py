@@ -741,3 +741,50 @@ def test_cli_live_wait_for_totp_overrides_totp_secret_and_respects_force_login(t
     mock_smart.generateSession.assert_not_called()
 
 
+def test_sinch_conversation_api_outbound_and_inbound_parsing():
+    mock_http = MagicMock()
+    tok_resp = MagicMock(status_code=200)
+    tok_resp.json.return_value = {"access_token": "sinch_tok_123"}
+    send_resp = MagicMock(status_code=200)
+    send_resp.json.return_value = {"message_id": "msg_999"}
+    mock_http.post.side_effect = [tok_resp, send_resp]
+
+    cfg = TotpNotificationConfig(
+        sinch_project_id="proj_1",
+        sinch_key_id="kid_1",
+        sinch_key_secret="ksec_1",
+        sinch_app_id="app_1",
+        sinch_region="us",
+        sinch_to_phone="8920952855",
+        sinch_channels="WHATSAPP,SMS",
+    )
+    notifier = TotpNotifier(cfg, http_client=mock_http)
+    assert "sinch" in notifier.configured_channels()
+    res = notifier.send_morning_prompt(client_code="DDVU070")
+    assert res["sinch"]["ok"] is True
+    assert mock_http.post.call_count == 2
+    send_call = mock_http.post.call_args_list[1]
+    assert "us.conversation.api.sinch.com/v1/projects/proj_1/messages:send" in send_call.args[0]
+    identities = send_call.kwargs["json"]["recipient"]["identified_by"]["channel_identities"]
+    assert identities == [
+        {"channel": "WHATSAPP", "identity": "8920952855"},
+        {"channel": "SMS", "identity": "+918920952855"},
+    ]
+
+    # Inbound Sinch Conversation webhook payload
+    sinch_inbound = {
+        "message": {
+            "channel_identity": {"channel": "WHATSAPP", "identity": "918920952855"},
+            "contact_message": {"text_message": {"text": "TOTP 482910"}},
+        }
+    }
+    sender, code, err = parse_whatsapp_inbound(
+        json_payload=sinch_inbound,
+        allowed_from=cfg.effective_whatsapp_allowed_from(),
+    )
+    assert err is None
+    assert code == "482910"
+    assert sender == "918920952855"
+
+
+
