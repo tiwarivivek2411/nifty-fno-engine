@@ -6,7 +6,7 @@ from typing import Any, Callable, Dict, Optional
 from flask import Flask, jsonify, render_template_string, request
 
 from .angel_client import AngelFNOClient
-from .data_feed import NiftyTickToCandleAggregator, parse_timeframe
+from .data_feed import NiftyTickToCandleAggregator, parse_timeframe, parse_timeframe_list
 from .engine import PaperTradingEngine
 from .nifty_universe import NIFTY_SPOT_TOKEN, is_valid_nifty_spot, validate_nifty_payload
 from .strategy_factory import StrategyFactory
@@ -136,13 +136,15 @@ def create_webhook_app(
     app = Flask(__name__)
     app.config["ENGINES"] = engines
 
-    default_tf = parse_timeframe(interval)[0]
+    req_tfs = parse_timeframe_list(interval)
+    default_tf = req_tfs[0]
     engines_by_tf: Dict[str, list] = {}
     for eng in engines.values():
         tf = getattr(eng, "timeframe", default_tf)
         engines_by_tf.setdefault(tf, []).append(eng)
     if not engines_by_tf:
-        engines_by_tf[default_tf] = []
+        for tf in req_tfs:
+            engines_by_tf[tf] = []
 
     aggregators: Dict[str, NiftyTickToCandleAggregator] = {}
     for tf, tf_engines in engines_by_tf.items():

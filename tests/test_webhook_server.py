@@ -174,7 +174,7 @@ def test_webhook_multi_timeframe_tick_aggregation(tmp_path):
         ledger_root=str(tmp_path / "mtf"),
         reset_ledgers=True,
     )
-    app = create_webhook_app(engines=engines, interval="1m")
+    app = create_webhook_app(engines=engines, interval="30s,1m,5m")
     client = app.test_client()
 
     r_h = client.get("/health").get_json()

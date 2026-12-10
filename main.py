@@ -178,7 +178,7 @@ def bootstrap_live_from_0915(
     warmup_start = (today_open - timedelta(days=warmup_days)).strftime("%Y-%m-%d 09:15")
     end_str = ref_now.strftime("%Y-%m-%d %H:%M")
 
-    tfs = sorted({getattr(eng, "timeframe", parse_timeframe(interval)[0]) for eng in engines.values()})
+    tfs = sorted({getattr(eng, "timeframe", parse_timeframe_list(interval)[0]) for eng in engines.values()})
     base_angel_interval = "ONE_MINUTE" if len(tfs) > 1 or parse_timeframe(tfs[0])[1] < 60 else parse_timeframe(tfs[0])[2]
 
     df = client.fetch_historical_data(
