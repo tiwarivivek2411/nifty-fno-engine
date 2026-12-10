@@ -40,6 +40,8 @@ class StrategyFactory:
         angel_client=None,
         strike_offset: str = "ATM",
         auto_square_off: bool = True,
+        restore_state: bool = True,
+        sync_every_bar: bool = True,
     ) -> PaperTradingEngine:
         if algo_name not in ALGO_REGISTRY:
             raise ValueError(f"Unknown algorithm {algo_name!r}. Available: {sorted(ALGO_REGISTRY.keys())}")
@@ -56,6 +58,8 @@ class StrategyFactory:
             angel_client=angel_client,
             strike_offset=strike_offset,
             auto_square_off=auto_square_off,
+            restore_state=restore_state,
+            sync_every_bar=sync_every_bar,
         )
 
     @staticmethod
@@ -71,6 +75,8 @@ class StrategyFactory:
         ledger_root: str = "data/paper_trades/matrix",
         reset_ledgers: bool = False,
         strike_offset: str = "ATM",
+        restore_state: bool = True,
+        sync_every_bar: bool = True,
     ) -> Dict[str, PaperTradingEngine]:
         algos = algo_names or list(ALGO_REGISTRY.keys())
         modes = execution_modes or [m.value for m in ExecutionMode]
@@ -112,5 +118,36 @@ class StrategyFactory:
                         ledger=ledger,
                         angel_client=angel_client,
                         strike_offset=strike_offset,
+                        restore_state=restore_state and not reset_ledgers,
+                        sync_every_bar=sync_every_bar,
                     )
         return engines
+
+    @staticmethod
+    def build_leaderboard(engines: Dict[str, PaperTradingEngine]) -> List[dict]:
+        """Ranks engines by total P&L (realized + unrealized) to identify the best algo/mode/SL-TP."""
+        rows = []
+        for key, eng in engines.items():
+            s = eng.get_summary()
+            total_pnl = round(s["realized_pnl"] + s["unrealized_pnl"], 2)
+            rows.append(
+                {
+                    "strategy_key": key,
+                    "algo": s["algo"],
+                    "execution_mode": s["execution_mode"],
+                    "sl_tp_preset": s["sl_tp_preset"],
+                    "account_value": s["account_value"],
+                    "realized_pnl": s["realized_pnl"],
+                    "unrealized_pnl": s["unrealized_pnl"],
+                    "total_pnl": total_pnl,
+                    "return_pct": round((total_pnl / s["starting_balance"]) * 100.0, 2),
+                    "total_charges": s["total_charges"],
+                    "closed_trades": s["closed_trades_count"],
+                    "open_positions": s["open_positions_count"],
+                    "win_rate_pct": s["win_rate_pct"],
+                }
+            )
+        rows.sort(key=lambda r: (r["total_pnl"], r["win_rate_pct"]), reverse=True)
+        for rank, row in enumerate(rows, start=1):
+            row["rank"] = rank
+        return rows

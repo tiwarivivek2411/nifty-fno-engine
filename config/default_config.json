@@ -96,7 +96,7 @@
   "webhook": {
     "host": "127.0.0.1",
     "port": 5055,
-    "interval": "FIVE_MINUTE"
+    "interval": "ONE_MINUTE"
   },
   "paper_trading": {
     "ledger_dir": "data/paper_trades",

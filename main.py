@@ -1,8 +1,10 @@
 import argparse
 import json
 import os
+import threading
 import time
-from typing import Dict
+from datetime import datetime, timedelta
+from typing import Dict, Optional
 
 import pandas as pd
 from dotenv import load_dotenv
@@ -14,7 +16,6 @@ from src.data_feed import (
     NiftyTickToCandleAggregator,
     WebhookDispatcher,
 )
-from src.models import ExecutionMode
 from src.nifty_universe import NIFTY_SPOT_TOKEN, NiftyUniverse
 from src.option_pricing import (
     black_scholes_price,
@@ -30,19 +31,76 @@ def load_config(path: str = "config/default_config.json") -> dict:
         return json.load(f)
 
 
-def build_angel_client_from_env(totp: str = None) -> AngelFNOClient:
+def load_angel_credentials(cred_config_path: Optional[str] = None) -> Dict[str, str]:
+    """
+    Loads Angel SmartAPI credentials from `.env` (supporting both `ANGEL_*` and the
+    equity repo's `SMART_API_KEY` / `CLIENT_CODE` / `CLIENT_PASSWORD` / `TOTP_SECRET`)
+    with optional fallback to `config.json` `credentials`.
+    """
     load_dotenv()
-    api_key = os.getenv("ANGEL_API_KEY", "")
-    client_code = os.getenv("ANGEL_CLIENT_CODE", "")
-    password = os.getenv("ANGEL_PASSWORD", "")
-    totp_secret = os.getenv("ANGEL_TOTP_SECRET", "")
+    cfg_creds: dict = {}
+    for candidate in ([cred_config_path] if cred_config_path else ["config.json", "config/credentials.json"]):
+        if candidate and os.path.exists(candidate):
+            try:
+                with open(candidate, "r") as f:
+                    cfg_creds = json.load(f).get("credentials", {}) or {}
+                break
+            except Exception:
+                pass
+
+    api_key = (
+        os.getenv("ANGEL_API_KEY")
+        or os.getenv("SMART_API_KEY")
+        or cfg_creds.get("api_key")
+        or ""
+    ).strip()
+    client_code = (
+        os.getenv("ANGEL_CLIENT_CODE")
+        or os.getenv("CLIENT_CODE")
+        or cfg_creds.get("client_code")
+        or ""
+    ).strip()
+    password = (
+        os.getenv("ANGEL_PASSWORD")
+        or os.getenv("CLIENT_PASSWORD")
+        or cfg_creds.get("password")
+        or cfg_creds.get("mpin")
+        or ""
+    ).strip()
+    totp_secret = (
+        os.getenv("ANGEL_TOTP_SECRET")
+        or os.getenv("TOTP_SECRET")
+        or cfg_creds.get("totp_secret")
+        or ""
+    ).strip()
+    return {
+        "api_key": api_key,
+        "client_code": client_code,
+        "password": password,
+        "totp_secret": totp_secret,
+    }
+
+
+def build_angel_client_from_env(
+    totp: Optional[str] = None,
+    login_method: str = "totp",
+    force_login: bool = False,
+    prompt_totp: bool = False,
+    cred_config_path: Optional[str] = None,
+) -> AngelFNOClient:
+    creds = load_angel_credentials(cred_config_path=cred_config_path)
     client = AngelFNOClient(
-        api_key=api_key,
-        client_code=client_code,
-        password=password,
-        totp_secret=totp_secret,
+        api_key=creds["api_key"],
+        client_code=creds["client_code"],
+        password=creds["password"],
+        totp_secret=creds["totp_secret"],
     )
-    client.login_with_totp(totp_code=totp)
+    client.login(
+        method=login_method,
+        totp_code=totp,
+        use_cached_tokens=not force_login,
+        force_totp_prompt=prompt_totp,
+    )
     return client
 
 
@@ -68,6 +126,7 @@ def build_engines_from_args(args, config: dict, angel_client=None, universe=None
             universe=universe,
             angel_client=angel_client,
             strike_offset=args.strike_offset,
+            restore_state=True,
         )
         return {f"{algos[0]}__{modes[0]}__{presets[0]}": eng}
 
@@ -80,7 +139,73 @@ def build_engines_from_args(args, config: dict, angel_client=None, universe=None
         angel_client=angel_client,
         isolated_ledgers=True,
         strike_offset=args.strike_offset,
+        restore_state=True,
     )
+
+
+def bootstrap_live_from_0915(
+    client: AngelFNOClient,
+    engines: Dict,
+    interval: str = "ONE_MINUTE",
+    warmup_days: int = 5,
+    replay_today: bool = True,
+    now_dt: Optional[datetime] = None,
+) -> dict:
+    """
+    Fetches historical NIFTY Spot candles up to `now_dt`:
+    - Prior days (< today 09:15) warm up algorithm indicators without trading past days.
+    - Today's candles (>= today 09:15) replay through engines (when `replay_today=True`
+      and not already processed in restored state) so live status reflects 09:15 onward.
+    """
+    ref_now = now_dt or datetime.now()
+    today_open = ref_now.replace(hour=9, minute=15, second=0, microsecond=0)
+    warmup_start = (today_open - timedelta(days=warmup_days)).strftime("%Y-%m-%d 09:15")
+    end_str = ref_now.strftime("%Y-%m-%d %H:%M")
+
+    df = client.fetch_historical_data(
+        NIFTY_SPOT_TOKEN,
+        interval,
+        warmup_start,
+        end_str,
+        exchange="NSE",
+        use_cache=False,
+    )
+    if df is None or df.empty:
+        return {"warmup_candles": 0, "today_candles": 0, "replayed_trades": 0}
+
+    warmup_count = 0
+    today_count = 0
+    replayed_count = 0
+
+    for _, row in df.iterrows():
+        ts_val = pd.to_datetime(row["timestamp"]).to_pydatetime().replace(tzinfo=None)
+        candle = {
+            "timestamp": ts_val.strftime("%Y-%m-%d %H:%M:%S"),
+            "open": float(row["open"]),
+            "high": float(row["high"]),
+            "low": float(row["low"]),
+            "close": float(row["close"]),
+            "volume": float(row.get("volume", 0.0) or 0.0),
+        }
+        if ts_val < today_open:
+            warmup_count += 1
+            for eng in engines.values():
+                eng.algorithm.on_data(candle)
+        else:
+            today_count += 1
+            for eng in engines.values():
+                already_seen = bool(eng.last_timestamp and candle["timestamp"] <= eng.last_timestamp)
+                if replay_today and not already_seen:
+                    eng.on_candle(candle)
+                    replayed_count += 1
+                else:
+                    eng.algorithm.on_data(candle)
+
+    return {
+        "warmup_candles": warmup_count,
+        "today_candles": today_count,
+        "replayed_candles": replayed_count,
+    }
 
 
 def run_margin_demo(spot: float = 24000.0, config: dict = None) -> None:
@@ -107,6 +232,7 @@ def main():
         default="webhook",
     )
     parser.add_argument("--config", default="config/default_config.json")
+    parser.add_argument("--cred-config", default=None, help="Optional credentials JSON path (e.g. config.json)")
     parser.add_argument("--algo", default="supertrend", help="Algorithm name or 'all'")
     parser.add_argument(
         "--exec-mode",
@@ -116,15 +242,28 @@ def main():
     parser.add_argument("--sl-tp", default="FIXED_15X", help="SL/TP preset or 'all'")
     parser.add_argument("--strike-offset", default="ATM")
     parser.add_argument("--totp", default=None, help="6-digit Angel One TOTP")
+    parser.add_argument(
+        "--login-method",
+        choices=["totp", "browser"],
+        default="totp",
+        help="Angel SmartAPI login flow: 'totp' (generateSession) or 'browser' (publisher login)",
+    )
+    parser.add_argument("--force-login", action="store_true", help="Ignore cached tokens.json and re-authenticate")
+    parser.add_argument("--prompt-totp", action="store_true", help="Prompt interactively for 6-digit TOTP")
     parser.add_argument("--host", default=None)
     parser.add_argument("--port", type=int, default=None)
     parser.add_argument("--csv", default=None, help="CSV path for offline NIFTY backtest")
     parser.add_argument("--from-date", default="2024-01-01 09:15")
     parser.add_argument("--to-date", default="2024-01-15 15:30")
-    parser.add_argument("--interval", default="FIVE_MINUTE")
+    parser.add_argument("--interval", default=None, help="Candle interval (default from config: ONE_MINUTE)")
+    parser.add_argument("--no-bootstrap", action="store_true", help="Skip 09:15 historical warmup/replay in live mode")
+    parser.add_argument("--no-replay-today", action="store_true", help="Warm up only without replaying today's 09:15 candles")
+    parser.add_argument("--no-status-server", action="store_true", help="Disable HTTP status/webhook server in live mode")
+    parser.add_argument("--keep-open-on-exit", action="store_true", help="Keep open positions persisted on Ctrl+C exit")
     args = parser.parse_args()
 
     config = load_config(args.config)
+    interval = args.interval or config.get("webhook", {}).get("interval", "ONE_MINUTE")
 
     if args.mode == "list-algos":
         print("Algorithms (10):", StrategyFactory.list_algorithms())
@@ -142,11 +281,11 @@ def main():
         app = create_webhook_app(
             engines=engines,
             webhook_secret=os.getenv("WEBHOOK_SECRET", ""),
-            interval=args.interval,
+            interval=interval,
         )
         host = args.host or config.get("webhook", {}).get("host", "127.0.0.1")
         port = args.port or int(config.get("webhook", {}).get("port", 5055))
-        print(f"Starting NIFTY F&O Webhook Paper Server on http://{host}:{port}")
+        print(f"Starting NIFTY F&O Webhook Paper Server ({interval}) on http://{host}:{port}")
         print(f"Active Engines ({len(engines)}): {list(engines.keys())}")
         app.run(host=host, port=port)
         return
@@ -156,9 +295,15 @@ def main():
         if args.csv:
             df = pd.read_csv(args.csv)
         else:
-            client = build_angel_client_from_env(totp=args.totp)
+            client = build_angel_client_from_env(
+                totp=args.totp,
+                login_method=args.login_method,
+                force_login=args.force_login,
+                prompt_totp=args.prompt_totp,
+                cred_config_path=args.cred_config,
+            )
             df = client.fetch_historical_data(
-                NIFTY_SPOT_TOKEN, args.interval, args.from_date, args.to_date, exchange="NSE"
+                NIFTY_SPOT_TOKEN, interval, args.from_date, args.to_date, exchange="NSE"
             )
         algos = StrategyFactory.list_algorithms() if args.algo == "all" else [args.algo]
         modes = StrategyFactory.list_execution_modes() if args.exec_mode == "all" else [args.exec_mode]
@@ -169,7 +314,13 @@ def main():
 
     if args.mode == "live":
         load_dotenv()
-        client = build_angel_client_from_env(totp=args.totp)
+        client = build_angel_client_from_env(
+            totp=args.totp,
+            login_method=args.login_method,
+            force_login=args.force_login,
+            prompt_totp=args.prompt_totp,
+            cred_config_path=args.cred_config,
+        )
         universe = NiftyUniverse(
             lot_size=int(config["nifty"]["lot_size"]),
             strike_step=int(config["nifty"]["strike_step"]),
@@ -177,6 +328,33 @@ def main():
         )
         universe.load_scrip_master(download=True)
         engines = build_engines_from_args(args, config, angel_client=client, universe=universe)
+
+        if not args.no_bootstrap:
+            boot = bootstrap_live_from_0915(
+                client=client,
+                engines=engines,
+                interval=interval,
+                replay_today=not args.no_replay_today,
+            )
+            print(
+                f"09:15 Bootstrap ({interval}): warmup={boot['warmup_candles']} candles, "
+                f"today={boot['today_candles']} candles, replayed={boot['replayed_candles']}"
+            )
+
+        if not args.no_status_server:
+            app = create_webhook_app(
+                engines=engines,
+                webhook_secret=os.getenv("WEBHOOK_SECRET", ""),
+                interval=interval,
+            )
+            host = args.host or config.get("webhook", {}).get("host", "127.0.0.1")
+            port = args.port or int(config.get("webhook", {}).get("port", 5055))
+            srv = threading.Thread(
+                target=lambda: app.run(host=host, port=port, use_reloader=False),
+                daemon=True,
+            )
+            srv.start()
+            print(f"Live Status & Webhook API running on http://{host}:{port} (/leaderboard, /pnl, /positions)")
 
         feed_holder = {"feed": None}
 
@@ -190,7 +368,7 @@ def main():
             if feed_holder["feed"] and tokens_to_watch:
                 feed_holder["feed"].subscribe_fno_tokens(tokens_to_watch)
 
-        agg = NiftyTickToCandleAggregator(interval=args.interval, on_candle=on_completed_candle)
+        agg = NiftyTickToCandleAggregator(interval=interval, on_candle=on_completed_candle)
 
         def on_spot_tick(ltp: float, raw: dict):
             for eng in engines.values():
@@ -209,9 +387,16 @@ def main():
             if dispatcher_url
             else None
         )
+        initial_tokens = [
+            leg.contract.token
+            for eng in engines.values()
+            for pos in eng.open_positions
+            for leg in pos.legs
+        ]
         feed = AngelNiftyWebSocketFeed(
             angel_client=client,
             universe=universe,
+            fno_tokens=initial_tokens,
             on_spot_tick=on_spot_tick,
             on_fno_tick=on_fno_tick,
             webhook_dispatcher=dispatcher,
@@ -220,14 +405,22 @@ def main():
         if not feed.start():
             print("Failed to start Angel WebSocket feed.")
             return
-        print("Live NIFTY F&O Paper Trading running. Press Ctrl+C to square-off & exit.")
+        print(f"Live NIFTY F&O Paper Trading ({interval}) running ({len(engines)} engines). Press Ctrl+C to exit.")
         try:
             while True:
-                time.sleep(1)
+                time.sleep(60)
+                top = StrategyFactory.build_leaderboard(engines)[:5]
+                if top:
+                    best = top[0]
+                    print(
+                        f"[{datetime.now().strftime('%H:%M:%S')}] Spot={next(iter(engines.values())).last_spot:.2f} | "
+                        f"Top={best['strategy_key']} PnL=Rs {best['total_pnl']:,.2f} ({best['return_pct']}%)"
+                    )
         except KeyboardInterrupt:
             feed.stop()
-            for eng in engines.values():
-                eng.square_off_all("SHUTDOWN_SQUAREOFF")
+            if not args.keep_open_on_exit:
+                for eng in engines.values():
+                    eng.square_off_all("SHUTDOWN_SQUAREOFF")
 
 
 if __name__ == "__main__":

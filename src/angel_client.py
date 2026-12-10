@@ -1,8 +1,10 @@
 import json
 import os
 import time
+import webbrowser
 from datetime import datetime
 from typing import Callable, Dict, List, Optional
+from urllib.parse import parse_qs, urlparse
 
 import pandas as pd
 import pyotp
@@ -45,11 +47,12 @@ class AngelFNOClient:
         self,
         totp_code: Optional[str] = None,
         prompt_fn: Optional[Callable[[str], str]] = None,
+        force_prompt: bool = False,
     ) -> str:
         """
         Resolves a 6-digit TOTP code in priority order:
         1. Explicitly passed `totp_code` (e.g. CLI --totp or caller input)
-        2. `self.totp_secret` via pyotp
+        2. `self.totp_secret` via pyotp (unless `force_prompt=True`)
         3. Interactive prompt_fn (defaults to `input`)
         """
         if totp_code and str(totp_code).strip():
@@ -58,7 +61,7 @@ class AngelFNOClient:
                 raise ValueError(f"Invalid TOTP format: expected 6 digits, got {code!r}")
             return code
 
-        if self.totp_secret and str(self.totp_secret).strip():
+        if not force_prompt and self.totp_secret and str(self.totp_secret).strip():
             return pyotp.TOTP(self.totp_secret.strip()).now()
 
         prompter = prompt_fn or input
@@ -72,18 +75,23 @@ class AngelFNOClient:
         totp_code: Optional[str] = None,
         use_cached_tokens: bool = True,
         prompt_fn: Optional[Callable[[str], str]] = None,
+        force_prompt: bool = False,
     ) -> bool:
         """
         Authenticates with Angel SmartAPI using Client Code, Password/MPIN, and TOTP.
         """
         explicit_totp = totp_code is not None and str(totp_code).strip() != ""
-        if use_cached_tokens and not explicit_totp and self.load_tokens():
+        if use_cached_tokens and not explicit_totp and not force_prompt and self.load_tokens():
             return True
 
         if not all([self.api_key, self.client_code, self.password]):
-            raise ValueError("Missing ANGEL_API_KEY, ANGEL_CLIENT_CODE, or ANGEL_PASSWORD.")
+            raise ValueError(
+                "Missing Angel credentials (api_key, client_code, or password/mpin)."
+            )
 
-        totp = self.resolve_totp(totp_code=totp_code, prompt_fn=prompt_fn)
+        totp = self.resolve_totp(
+            totp_code=totp_code, prompt_fn=prompt_fn, force_prompt=force_prompt
+        )
         response = self.smart_api.generateSession(self.client_code, self.password, totp)
 
         if not response or not response.get("status"):
@@ -112,6 +120,88 @@ class AngelFNOClient:
 
         self.save_tokens()
         return True
+
+    def login_via_browser(
+        self,
+        use_cached_tokens: bool = True,
+        url_input_fn: Optional[Callable[[str], str]] = None,
+        open_browser: bool = True,
+    ) -> bool:
+        """
+        Publisher-login browser flow matching the equity trading repo:
+        checks cached `tokens.json` first, then opens Angel Publisher Login and
+        extracts `auth_token`, `feed_token`, `refresh_token` from the redirected URL.
+        """
+        if use_cached_tokens and self.load_tokens():
+            return True
+        if not self.api_key:
+            raise ValueError("Missing Angel API key for browser login.")
+
+        login_url = f"https://smartapi.angelone.in/publisher-login?api_key={self.api_key}"
+        print("\n--- ANGEL ONE PUBLISHER LOGIN ---")
+        print(f"1. Log in via browser at:\n   {login_url}")
+        print("2. Copy the ENTIRE redirected URL from the address bar and paste it below.")
+        if open_browser and url_input_fn is None:
+            try:
+                webbrowser.open(login_url)
+            except Exception:
+                pass
+
+        prompter = url_input_fn or input
+        redirected_url = str(prompter("Paste the Resulting URL here: ")).strip()
+        parsed = urlparse(redirected_url)
+        params = parse_qs(parsed.query) or parse_qs(parsed.fragment)
+
+        auth_token = params.get("auth_token", [None])[0]
+        feed_token = params.get("feed_token", [None])[0]
+        refresh_token = params.get("refresh_token", [None])[0]
+        if not auth_token:
+            raise RuntimeError("Failed to extract auth_token from redirected URL.")
+
+        self.auth_token = auth_token
+        self.feed_token = feed_token
+        self.refresh_token = refresh_token
+        self.session_data = {
+            "jwtToken": self.auth_token,
+            "refreshToken": self.refresh_token,
+            "feedToken": self.feed_token,
+            "clientCode": self.client_code,
+            "savedAt": datetime.now().isoformat(),
+        }
+
+        self.smart_api.setAccessToken(self.auth_token)
+        if self.feed_token:
+            self.smart_api.setFeedToken(self.feed_token)
+        if self.refresh_token:
+            self.smart_api.setRefreshToken(self.refresh_token)
+        if self.client_code:
+            self.smart_api.setUserId(self.client_code)
+
+        self.save_tokens()
+        return True
+
+    def login(
+        self,
+        method: str = "totp",
+        totp_code: Optional[str] = None,
+        use_cached_tokens: bool = True,
+        force_totp_prompt: bool = False,
+        prompt_fn: Optional[Callable[[str], str]] = None,
+    ) -> bool:
+        m = (method or "totp").strip().lower()
+        if m == "browser":
+            return self.login_via_browser(
+                use_cached_tokens=use_cached_tokens,
+                url_input_fn=prompt_fn,
+            )
+        if m == "totp":
+            return self.login_with_totp(
+                totp_code=totp_code,
+                use_cached_tokens=use_cached_tokens,
+                prompt_fn=prompt_fn,
+                force_prompt=force_totp_prompt,
+            )
+        raise ValueError(f"Unsupported login method: {method!r}. Expected 'totp' or 'browser'.")
 
     def save_tokens(self) -> None:
         if not self.session_data:
@@ -187,6 +277,7 @@ class AngelFNOClient:
         exchange: str = "NSE",
         tradingsymbol: Optional[str] = None,
         cache_dir: str = "data/historical",
+        use_cache: bool = True,
     ) -> pd.DataFrame:
         if exchange == "NSE" and str(token) != NIFTY_SPOT_TOKEN:
             raise ValueError(f"Only NIFTY Spot token {NIFTY_SPOT_TOKEN} is allowed on NSE.")
@@ -198,7 +289,7 @@ class AngelFNOClient:
         t_clean = to_date.replace(" ", "_").replace(":", "")
         cache_file = os.path.join(cache_dir, f"{exchange}_{token}_{interval}_{f_clean}_{t_clean}.csv")
 
-        if os.path.exists(cache_file):
+        if use_cache and os.path.exists(cache_file):
             df = pd.read_csv(cache_file)
             df["timestamp"] = pd.to_datetime(df["timestamp"])
             return df
@@ -249,7 +340,8 @@ class AngelFNOClient:
             .sort_values("timestamp")
             .reset_index(drop=True)
         )
-        final_df.to_csv(cache_file, index=False)
+        if use_cache:
+            final_df.to_csv(cache_file, index=False)
         return final_df
 
     def create_websocket(self) -> Optional[SmartWebSocketV2]:

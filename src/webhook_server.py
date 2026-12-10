@@ -7,6 +7,7 @@ from flask import Flask, jsonify, request
 from .data_feed import NiftyTickToCandleAggregator
 from .engine import PaperTradingEngine
 from .nifty_universe import NIFTY_SPOT_TOKEN, is_valid_nifty_spot, validate_nifty_payload
+from .strategy_factory import StrategyFactory
 
 
 def create_webhook_app(
@@ -204,6 +205,10 @@ def create_webhook_app(
     @app.get("/pnl")
     def pnl_summary():
         return jsonify({name: eng.get_summary() for name, eng in engines.items()})
+
+    @app.get("/leaderboard")
+    def leaderboard():
+        return jsonify({"leaderboard": StrategyFactory.build_leaderboard(engines)})
 
     @app.get("/paper-trades")
     def paper_trades():

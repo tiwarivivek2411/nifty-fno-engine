@@ -5,7 +5,15 @@ from typing import Dict, List, Optional
 
 from .algorithms.base import BaseAlgorithm
 from .execution_modes import ExecutionPlanBuilder, QuoteProvider
-from .models import ExecutionMode, Position, now_ist_str
+from .models import (
+    ExecutionMode,
+    OptionContract,
+    OrderLeg,
+    Position,
+    SLTPMode,
+    SLTPState,
+    now_ist_str,
+)
 from .nifty_universe import NiftyUniverse
 from .paper_ledger import PaperTradeLedger
 from .risk_manager import RiskManager
@@ -35,6 +43,8 @@ class PaperTradingEngine:
         strike_offset: str = "ATM",
         hedge_width_steps: Optional[int] = None,
         auto_square_off: bool = True,
+        restore_state: bool = True,
+        sync_every_bar: bool = True,
     ):
         self.algorithm = algorithm
         self.execution_mode = (
@@ -47,6 +57,8 @@ class PaperTradingEngine:
         self.strike_offset = strike_offset
         self.hedge_width_steps = hedge_width_steps
         self.auto_square_off = auto_square_off
+        self.restore_state = restore_state
+        self.sync_every_bar = sync_every_bar
 
         nifty_cfg = config.get("nifty", {})
         self.universe = universe or NiftyUniverse(
@@ -78,6 +90,8 @@ class PaperTradingEngine:
         self.starting_balance = self.risk_manager.starting_balance
         self.realized_pnl = 0.0
         self.total_charges = 0.0
+        self.closed_trades_count = 0
+        self.wins_count = 0
         self.open_positions: List[Position] = []
         self.closed_positions: List[Position] = []
         self.last_spot: float = 0.0
@@ -85,6 +99,8 @@ class PaperTradingEngine:
         self.rejected_trades: List[dict] = []
         self._lock = threading.RLock()
 
+        if self.restore_state:
+            self._restore_state()
         self._sync_state()
 
     @property
@@ -191,7 +207,8 @@ class PaperTradingEngine:
             self.last_timestamp = dt.strftime("%Y-%m-%d %H:%M:%S")
             self._update_quotes(quotes)
             closed = self._refresh_open_positions(self.last_spot, dt)
-            self._sync_state()
+            if self.sync_every_bar or closed:
+                self._sync_state()
             return {
                 "spot": self.last_spot,
                 "closed_positions": [p.position_id for p in closed],
@@ -248,7 +265,8 @@ class PaperTradingEngine:
                         expiry=expiry,
                     )
 
-            self._sync_state()
+            if self.sync_every_bar or opened_pos or closed_on_sltp or closed_on_reverse:
+                self._sync_state()
             return {
                 "timestamp": ts_str,
                 "spot": spot_price,
@@ -406,6 +424,9 @@ class PaperTradingEngine:
 
         self.open_positions.remove(pos)
         self.closed_positions.append(pos)
+        self.closed_trades_count += 1
+        if net_pnl > 0:
+            self.wins_count += 1
         self.realized_pnl = round(self.realized_pnl + net_pnl, 2)
         self.total_charges = round(self.total_charges + charges, 2)
 
@@ -422,8 +443,8 @@ class PaperTradingEngine:
 
     def get_summary(self) -> dict:
         with self._lock:
-            wins = sum(1 for p in self.closed_positions if p.net_pnl > 0)
-            total_closed = len(self.closed_positions)
+            total_closed = self.closed_trades_count
+            wins = self.wins_count
             win_rate = round((wins / total_closed) * 100.0, 2) if total_closed > 0 else 0.0
             return {
                 "algo": self.algorithm.name,
@@ -439,6 +460,7 @@ class PaperTradingEngine:
                 "return_pct": round((self.realized_pnl / self.starting_balance) * 100.0, 2),
                 "open_positions_count": len(self.open_positions),
                 "closed_trades_count": total_closed,
+                "wins_count": wins,
                 "win_rate_pct": win_rate,
                 "last_spot": self.last_spot,
                 "last_timestamp": self.last_timestamp,
@@ -447,15 +469,46 @@ class PaperTradingEngine:
                         "position_id": p.position_id,
                         "bias": p.bias,
                         "entry_time": p.entry_time,
+                        "entry_spot": p.entry_spot,
+                        "capital_allocated": p.capital_allocated,
                         "margin_used": p.margin_used,
+                        "naked_margin_estimate": p.naked_margin_estimate,
                         "margin_saved": p.margin_saved,
+                        "max_profit_estimate": (
+                            None if p.max_profit_estimate == float("inf") else p.max_profit_estimate
+                        ),
+                        "max_loss_estimate": p.max_loss_estimate,
                         "unrealized_pnl": p.unrealized_pnl,
+                        "sl_state": {
+                            "preset_name": p.sl_state.preset_name,
+                            "mode": p.sl_state.mode.value,
+                            "multiplier": p.sl_state.multiplier,
+                            "sl_pct": p.sl_state.sl_pct,
+                            "tp_pct": p.sl_state.tp_pct,
+                            "trail_pct": p.sl_state.trail_pct,
+                            "breakeven_trigger_pct": p.sl_state.breakeven_trigger_pct,
+                            "steps": p.sl_state.steps,
+                            "atr_sl_mult": p.sl_state.atr_sl_mult,
+                            "atr_tp_mult": p.sl_state.atr_tp_mult,
+                            "entry_atr_pct": p.sl_state.entry_atr_pct,
+                            "peak_pnl_pct": p.sl_state.peak_pnl_pct,
+                            "active_sl_pct": p.sl_state.active_sl_pct,
+                            "breakeven_armed": p.sl_state.breakeven_armed,
+                            "initialized": p.sl_state.initialized,
+                        },
                         "legs": [
                             {
                                 "seq": l.execution_seq,
                                 "role": l.leg_role,
                                 "side": l.side,
                                 "symbol": l.contract.symbol,
+                                "token": l.contract.token,
+                                "strike": l.contract.strike,
+                                "option_type": l.contract.option_type,
+                                "expiry": l.contract.expiry,
+                                "lot_size": l.contract.lot_size,
+                                "exchange": l.contract.exchange,
+                                "lots": l.lots,
                                 "qty": l.qty,
                                 "entry_price": l.entry_price,
                                 "current_price": l.current_price,
@@ -466,6 +519,103 @@ class PaperTradingEngine:
                     for p in self.open_positions
                 ],
             }
+
+    def _restore_state(self) -> None:
+        state = self.ledger.read_portfolio_state()
+        if not state:
+            return
+        if (
+            state.get("algo") != self.algorithm.name
+            or state.get("execution_mode") != self.execution_mode.value
+            or state.get("sl_tp_preset") != self.sl_tp_preset
+        ):
+            return
+        try:
+            self.realized_pnl = float(state.get("realized_pnl", 0.0) or 0.0)
+            self.total_charges = float(state.get("total_charges", 0.0) or 0.0)
+            self.closed_trades_count = int(state.get("closed_trades_count", 0) or 0)
+            if "wins_count" in state:
+                self.wins_count = int(state.get("wins_count", 0) or 0)
+            else:
+                win_rate = float(state.get("win_rate_pct", 0.0) or 0.0)
+                self.wins_count = int(round((win_rate / 100.0) * self.closed_trades_count))
+            self.last_spot = float(state.get("last_spot", 0.0) or 0.0)
+            self.last_timestamp = str(state.get("last_timestamp", "") or "")
+
+            restored: List[Position] = []
+            for pdata in state.get("open_positions", []):
+                legs_raw = pdata.get("legs", [])
+                if not legs_raw or "token" not in legs_raw[0]:
+                    continue
+                legs = [
+                    OrderLeg(
+                        leg_role=l["role"],
+                        side=l["side"],
+                        contract=OptionContract(
+                            symbol=l["symbol"],
+                            token=str(l["token"]),
+                            strike=float(l["strike"]),
+                            option_type=l["option_type"],
+                            expiry=l["expiry"],
+                            lot_size=int(l.get("lot_size", self.universe.lot_size)),
+                            exchange=l.get("exchange", "NFO"),
+                            underlying="NIFTY",
+                        ),
+                        qty=int(l["qty"]),
+                        lots=int(l.get("lots", max(1, int(l["qty"]) // self.universe.lot_size))),
+                        entry_price=float(l["entry_price"]),
+                        current_price=float(l.get("current_price", l["entry_price"])),
+                        execution_seq=int(l.get("seq", 1)),
+                    )
+                    for l in legs_raw
+                ]
+                sl_raw = pdata.get("sl_state") or {}
+                if sl_raw:
+                    sl_state = SLTPState(
+                        preset_name=sl_raw.get("preset_name", self.sl_tp_preset),
+                        mode=SLTPMode(sl_raw["mode"]),
+                        multiplier=int(sl_raw.get("multiplier", 15)),
+                        sl_pct=float(sl_raw.get("sl_pct", 0.30)),
+                        tp_pct=float(sl_raw.get("tp_pct", 0.60)),
+                        trail_pct=float(sl_raw.get("trail_pct", 0.0)),
+                        breakeven_trigger_pct=float(sl_raw.get("breakeven_trigger_pct", 0.0)),
+                        steps=list(sl_raw.get("steps", [])),
+                        atr_sl_mult=float(sl_raw.get("atr_sl_mult", 1.5)),
+                        atr_tp_mult=float(sl_raw.get("atr_tp_mult", 3.0)),
+                        entry_atr_pct=float(sl_raw.get("entry_atr_pct", 0.0)),
+                        peak_pnl_pct=float(sl_raw.get("peak_pnl_pct", 0.0)),
+                        active_sl_pct=float(sl_raw.get("active_sl_pct", -0.30)),
+                        breakeven_armed=bool(sl_raw.get("breakeven_armed", False)),
+                        initialized=bool(sl_raw.get("initialized", False)),
+                    )
+                else:
+                    sl_state = build_sl_tp_state(self.sl_tp_preset, self.config)
+
+                max_prof = pdata.get("max_profit_estimate")
+                restored.append(
+                    Position(
+                        position_id=pdata["position_id"],
+                        algo_name=self.algorithm.name,
+                        execution_mode=self.execution_mode,
+                        sl_tp_preset=self.sl_tp_preset,
+                        bias=pdata["bias"],
+                        legs=legs,
+                        entry_time=pdata["entry_time"],
+                        entry_spot=float(pdata.get("entry_spot", self.last_spot)),
+                        capital_allocated=float(pdata.get("capital_allocated", pdata.get("margin_used", 0.0))),
+                        margin_used=float(pdata.get("margin_used", 0.0)),
+                        naked_margin_estimate=float(pdata.get("naked_margin_estimate", 0.0)),
+                        margin_saved=float(pdata.get("margin_saved", 0.0)),
+                        max_profit_estimate=float("inf") if max_prof is None else float(max_prof),
+                        max_loss_estimate=float(pdata.get("max_loss_estimate", 0.0)),
+                        sl_state=sl_state,
+                        current_spot=self.last_spot,
+                        unrealized_pnl=float(pdata.get("unrealized_pnl", 0.0)),
+                    )
+                )
+            self.open_positions = restored
+        except Exception:
+            pass
 
     def _sync_state(self) -> None:
         self.ledger.write_portfolio_state(self.get_summary())

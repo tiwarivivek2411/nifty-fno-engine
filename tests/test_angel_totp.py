@@ -114,3 +114,65 @@ def test_explicit_totp_overrides_cached_tokens_and_stale_tokens_rejected(tmp_pat
     assert client.login_with_totp(totp_code="112233", use_cached_tokens=True)
     mock_smart.generateSession.assert_called_once_with("c", "p", "112233")
     assert client.auth_token == "fresh_jwt"
+
+
+def test_browser_login_and_force_totp_prompt_and_equity_repo_env_aliases(tmp_path, monkeypatch):
+    mock_smart = MagicMock()
+    mock_smart.generateSession.return_value = {
+        "status": True,
+        "data": {"jwtToken": "prompt_jwt", "refreshToken": "r3", "feedToken": "f3"},
+    }
+    tokens_file = str(tmp_path / "tokens_browser.json")
+    secret = pyotp.random_base32()
+    client = AngelFNOClient(
+        api_key="k_browser",
+        client_code="DDVU070",
+        password="mpin",
+        totp_secret=secret,
+        tokens_path=tokens_file,
+        smart_api_factory=lambda _: mock_smart,
+    )
+
+    # force_prompt=True must prompt user even when totp_secret is configured
+    assert client.login(
+        method="totp",
+        use_cached_tokens=False,
+        force_totp_prompt=True,
+        prompt_fn=lambda _: "778899",
+    )
+    mock_smart.generateSession.assert_called_once_with("DDVU070", "mpin", "778899")
+
+    # Browser login extracts tokens from redirected URL and saves tokens.json
+    client_b = AngelFNOClient(
+        api_key="k_browser",
+        client_code="DDVU070",
+        tokens_path=str(tmp_path / "tokens_pub.json"),
+        smart_api_factory=lambda _: mock_smart,
+    )
+    redirect = "http://localhost/?auth_token=b_jwt&feed_token=b_feed&refresh_token=b_ref"
+    assert client_b.login_via_browser(
+        use_cached_tokens=False,
+        url_input_fn=lambda _: redirect,
+        open_browser=False,
+    )
+    assert client_b.auth_token == "b_jwt"
+    assert client_b.feed_token == "b_feed"
+
+    # Equity repo env aliases (SMART_API_KEY, CLIENT_CODE, CLIENT_PASSWORD, TOTP_SECRET)
+    from main import load_angel_credentials
+
+    monkeypatch.delenv("ANGEL_API_KEY", raising=False)
+    monkeypatch.delenv("ANGEL_CLIENT_CODE", raising=False)
+    monkeypatch.delenv("ANGEL_PASSWORD", raising=False)
+    monkeypatch.delenv("ANGEL_TOTP_SECRET", raising=False)
+    monkeypatch.setenv("SMART_API_KEY", "smart_k")
+    monkeypatch.setenv("CLIENT_CODE", "DDVU070")
+    monkeypatch.setenv("CLIENT_PASSWORD", "pass123")
+    monkeypatch.setenv("TOTP_SECRET", "JBSWY3DPEHPK3PXP")
+    creds = load_angel_credentials(cred_config_path=str(tmp_path / "missing.json"))
+    assert creds == {
+        "api_key": "smart_k",
+        "client_code": "DDVU070",
+        "password": "pass123",
+        "totp_secret": "JBSWY3DPEHPK3PXP",
+    }

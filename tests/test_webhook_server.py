@@ -147,3 +147,11 @@ def test_webhook_accepts_hedge_leg_ticks_and_spot_aliases_and_concurrency(tmp_pa
     with ThreadPoolExecutor(max_workers=6) as pool:
         statuses = list(pool.map(send_tick, range(12)))
     assert all(s == 200 for s in statuses)
+
+    # Leaderboard endpoint returns ranked engines
+    r_lb = client.get("/leaderboard")
+    assert r_lb.status_code == 200
+    lb = r_lb.get_json()["leaderboard"]
+    assert len(lb) == 1
+    assert lb[0]["rank"] == 1
+    assert lb[0]["strategy_key"] == "hs"

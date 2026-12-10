@@ -33,6 +33,8 @@ class NiftyFNOBacktester:
             isolated_ledgers=True,
             ledger_root=os.path.join(report_dir, "trades"),
             reset_ledgers=True,
+            restore_state=False,
+            sync_every_bar=False,
         )
 
         rows = []

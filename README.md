@@ -8,8 +8,8 @@ A dedicated, standalone algorithmic trading & paper-execution engine strictly fo
    - Permits only NIFTY Spot (`99926000`) and `NFO` `NIFTY` Futures/Options (`CE`/`PE`/`FUT`).
    - Rejects `BANKNIFTY`, `FINNIFTY`, `MIDCPNIFTY`, equities, and non-NSE/NFO payloads.
 
-2. **TOTP Authentication (`src/angel_client.py`)**
-   - Supports user-supplied 6-digit TOTP (`--totp 123456` or interactive prompt), `ANGEL_TOTP_SECRET` via `pyotp`, and `tokens.json` caching.
+2. **TOTP & Publisher Browser Login (`src/angel_client.py`)**
+   - Supports the same login conventions as the equity trading repo: `.env` (`ANGEL_*` or `SMART_API_KEY` / `CLIENT_CODE` / `CLIENT_PASSWORD` / `TOTP_SECRET`), `config.json` `credentials` fallback, user-supplied 6-digit TOTP (`--totp 123456` or `--prompt-totp`), `login_via_browser()` (`--login-method browser`), and `tokens.json` same-day caching.
 
 3. **3 NIFTY F&O Execution Modes (`src/execution_modes.py`)**
    - `PLAIN_OPTION_BUY`: Long CE (bullish) or Long PE (bearish) — **strictly max 5% of account value** (`₹50,000` on ₹10 Lakh).
@@ -28,16 +28,16 @@ A dedicated, standalone algorithmic trading & paper-execution engine strictly fo
    - `ATR_DYNAMIC` (`ATR_DYNAMIC_15X`)
    - `NONE_SIGNAL_ONLY` (`SIGNAL_ONLY`)
 
-6. **Live Webhooks + Angel WebSocket + Paper Trade Ledger (`src/webhook_server.py`, `src/paper_ledger.py`)**
-   - Starting account balance: **₹10,00,000 (10 Lakh)**.
-   - Every trade entry/exit is logged to `data/paper_trades/paper_trades.csv`, `trades.jsonl`, and `portfolio_state.json` to confirm realized/unrealized P&L.
-   - Webhook endpoints: `POST /webhook/tick`, `POST /webhook/candle`, `POST /webhook/signal`, `POST /square-off`, `GET /positions`, `GET /pnl`, `GET /paper-trades`.
+6. **Live 1-Minute / Webhooks / Month-Long Persistence (`src/webhook_server.py`, `src/paper_ledger.py`)**
+   - Starting account balance: **₹10,00,000 (10 Lakh)**; persists across restarts in `portfolio_state.json`, `paper_trades.csv`, and `trades.jsonl` so you can run continuously for a month to find the best algo.
+   - Live mode (`--mode live`) defaults to `ONE_MINUTE` candles, bootstraps from `09:15` (with prior-day indicator warmup + today replay), streams Angel WebSocket ticks, and exposes live status & leaderboard endpoints on `http://127.0.0.1:5055`.
+   - Endpoints: `POST /webhook/tick`, `POST /webhook/candle`, `POST /webhook/signal`, `POST /square-off`, `GET /positions`, `GET /pnl`, `GET /leaderboard`, `GET /paper-trades`.
 
 ## Quick Start
 
 ```bash
 cp .env.example .env
-# Fill ANGEL_API_KEY, ANGEL_CLIENT_CODE, ANGEL_PASSWORD (leave ANGEL_TOTP_SECRET blank if entering TOTP manually)
+# Fill ANGEL_* (or SMART_API_KEY, CLIENT_CODE, CLIENT_PASSWORD, TOTP_SECRET) in .env
 
 # List all 10 algos, 3 execution modes, and 10x-20x SL/TP presets
 python3 main.py --mode list-algos
@@ -45,14 +45,18 @@ python3 main.py --mode list-algos
 # Inspect India hedged option sell margin savings
 python3 main.py --mode margin-demo
 
-# Start Webhook Paper Trading Server (receives live NIFTY F&O ticks/candles/signals)
-python3 main.py --mode webhook --algo supertrend --exec-mode HEDGED_OPTION_SELL --sl-tp FIXED_15X
+# Start Webhook Paper Trading Server (1-minute default, all algos & modes)
+python3 main.py --mode webhook --algo all --exec-mode all --sl-tp FIXED_15X --interval ONE_MINUTE
 
-# Start Angel Live WebSocket + TOTP Paper Trading
-python3 main.py --mode live --totp 123456 --algo keltner --exec-mode HEDGED_OPTION_BUY --sl-tp TRAILING_15X
+# Start Angel Live WebSocket + TOTP Paper Trading from 09:15 (prompts for TOTP if --prompt-totp)
+python3 main.py --mode live --prompt-totp --algo all --exec-mode all --sl-tp FIXED_15X --interval ONE_MINUTE
 
-# Run Backtest on local NIFTY CSV across all algos & modes
-python3 main.py --mode backtest --csv /path/to/nifty_5m.csv --algo all --exec-mode all --sl-tp FIXED_15X
+# Or pass TOTP directly / use browser publisher login
+python3 main.py --mode live --totp 123456 --algo supertrend --exec-mode HEDGED_OPTION_SELL --sl-tp FIXED_15X
+python3 main.py --mode live --login-method browser --algo all --exec-mode all --sl-tp FIXED_15X
+
+# Run Backtest on local NIFTY CSV across all algos, modes, and SL/TP presets
+python3 main.py --mode backtest --csv /path/to/nifty_5m.csv --algo all --exec-mode all --sl-tp all
 ```
 
 ## Running Tests

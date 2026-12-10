@@ -70,7 +70,7 @@ class PaperTradeLedger:
                 os.makedirs(parent, exist_ok=True)
 
         if reset_on_init:
-            for p in (self.csv_path, self.jsonl_path):
+            for p in (self.csv_path, self.jsonl_path, self.state_path):
                 if os.path.exists(p):
                     os.remove(p)
 
