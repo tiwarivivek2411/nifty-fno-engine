@@ -3,7 +3,7 @@ import json
 import os
 import threading
 import time
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Dict, Optional
 
 import pandas as pd
@@ -19,6 +19,7 @@ from src.data_feed import (
     parse_timeframe_list,
     resample_ohlc_dataframe,
 )
+from src.market_calendar import is_trading_day
 from src.nifty_universe import NIFTY_SPOT_TOKEN, NiftyUniverse
 from src.option_pricing import (
     estimate_hedged_sell_margin,
@@ -325,6 +326,11 @@ def main():
         help="Angel SmartAPI login flow: 'totp' (generateSession) or 'browser' (publisher login)",
     )
     parser.add_argument("--force-login", action="store_true", help="Ignore cached tokens.json and re-authenticate")
+    parser.add_argument(
+        "--ignore-holidays",
+        action="store_true",
+        help="Run even on weekends/NSE holidays (default: live/totp modes skip non-trading days)",
+    )
     parser.add_argument("--prompt-totp", action="store_true", help="Prompt interactively for 6-digit TOTP")
     parser.add_argument(
         "--wait-for-totp",
@@ -403,6 +409,13 @@ def main():
         return
 
     if args.mode == "totp-listen":
+        if not args.ignore_holidays and not is_trading_day(
+            date.today(),
+            config.get("nse_holidays", []),
+            skip_weekends=bool(config.get("skip_weekends", True)),
+        ):
+            print(f"Skipping: {date.today().isoformat()} is not an NSE trading day (weekend/holiday).")
+            return
         load_dotenv()
         client = build_unauthenticated_angel_client_from_env(cred_config_path=args.cred_config)
         if not args.force_login and client.load_tokens():
@@ -519,6 +532,13 @@ def main():
         return
 
     if args.mode == "live":
+        if not args.ignore_holidays and not is_trading_day(
+            date.today(),
+            config.get("nse_holidays", []),
+            skip_weekends=bool(config.get("skip_weekends", True)),
+        ):
+            print(f"Skipping: {date.today().isoformat()} is not an NSE trading day (weekend/holiday).")
+            return
         load_dotenv()
         notif_cfg = TotpNotificationConfig.from_env()
         notifier = TotpNotifier(notif_cfg)
