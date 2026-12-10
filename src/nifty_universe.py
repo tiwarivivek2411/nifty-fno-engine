@@ -221,7 +221,41 @@ class NiftyUniverse:
         self.expiries = [
             k for k, _ in sorted(expiry_dates.items(), key=lambda kv: kv[1])
         ]
+        # Sync lot_size and expiry_weekday from live NIFTY option master when loaded
+        opt_lots = [c.lot_size for c in self.contracts.values() if c.option_type in ("CE", "PE") and c.lot_size > 0]
+        if opt_lots:
+            self.lot_size = opt_lots[0]
+        if self.expiries:
+            first_dt = self.parse_expiry_date(self.expiries[0])
+            if first_dt is not None:
+                self.expiry_weekday = first_dt.weekday()
         return loaded
+
+    def get_option_chain_contracts(
+        self,
+        spot_price: float,
+        steps: int = 6,
+        expiry: Optional[str] = None,
+        ref_date: Optional[datetime] = None,
+    ) -> List[OptionContract]:
+        """Returns ATM +/- `steps` NIFTY CE and PE contracts for WebSocket subscription or NFO history fetch."""
+        atm = self.get_atm_strike(spot_price)
+        out: List[OptionContract] = []
+        seen = set()
+        for offset in range(-steps, steps + 1):
+            strike = atm + offset * self.strike_step
+            for opt_type in ("CE", "PE"):
+                c = self.resolve_option_contract(
+                    spot_price=spot_price,
+                    option_type=opt_type,
+                    explicit_strike=strike,
+                    expiry=expiry,
+                    ref_date=ref_date,
+                )
+                if c.symbol not in seen:
+                    seen.add(c.symbol)
+                    out.append(c)
+        return out
 
     def load_scrip_master(self, download: bool = False) -> int:
         if os.path.exists(self.scrip_cache_path) and not download:

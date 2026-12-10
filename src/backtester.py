@@ -3,18 +3,87 @@ from typing import Dict, List, Optional
 
 import pandas as pd
 
+from .data_feed import parse_timeframe, resample_ohlc_dataframe
+from .execution_modes import QuoteProvider
+from .nifty_universe import NIFTY_SPOT_TOKEN, NiftyUniverse
 from .strategy_factory import StrategyFactory
 
 
 class NiftyFNOBacktester:
     """
-    Replays historical NIFTY Spot OHLCV candles across selected algorithms,
-    execution modes (PLAIN_OPTION_BUY, HEDGED_OPTION_BUY, HEDGED_OPTION_SELL),
-    and 10x-20x SL/TP presets, writing full paper trade logs and comparison summary.
+    Replays historical NIFTY Spot + real NIFTY NFO option OHLCV candles across selected
+    algorithms, execution modes, 10x-20x SL/TP presets, and timeframes (1m, 3m, 5m, 15m, ...),
+    without Black-Scholes fabrication.
     """
 
     def __init__(self, config: dict):
         self.config = config
+
+    @staticmethod
+    def build_quotes_by_timestamp(quotes_df: Optional[pd.DataFrame]) -> Dict[str, Dict[str, float]]:
+        """Indexes a `timestamp,symbol,close` (or `ltp`) DataFrame into `{ts_str: {symbol: price}}`."""
+        if quotes_df is None or quotes_df.empty:
+            return {}
+        price_col = "close" if "close" in quotes_df.columns else "ltp"
+        out: Dict[str, Dict[str, float]] = {}
+        for _, row in quotes_df.iterrows():
+            ts_str = str(row["timestamp"])[:19].replace("T", " ")
+            sym = str(row["symbol"]).strip().upper()
+            px = float(row[price_col])
+            if sym and px > 0:
+                out.setdefault(ts_str, {})[sym] = px
+                out.setdefault(ts_str[:16], {})[sym] = px
+        return out
+
+    def fetch_angel_option_candles(
+        self,
+        angel_client,
+        universe: NiftyUniverse,
+        spot_df: pd.DataFrame,
+        from_date: str,
+        to_date: str,
+        interval: str = "ONE_MINUTE",
+        strike_steps: int = 8,
+    ) -> QuoteProvider:
+        """
+        Fetches real historical NIFTY NFO option candles from Angel SmartAPI for active contracts
+        covering the observed spot range. Returns a populated `QuoteProvider`.
+        """
+        qp = QuoteProvider(angel_client=angel_client, candle_interval=interval)
+        if spot_df is None or spot_df.empty or not universe.contracts:
+            return qp
+
+        min_spot = float(spot_df["close"].min())
+        max_spot = float(spot_df["close"].max())
+        mid_spot = (min_spot + max_spot) / 2.0
+        half_range_steps = max(strike_steps, int(round((max_spot - min_spot) / max(universe.strike_step, 1))) + 4)
+
+        contracts = universe.get_option_chain_contracts(mid_spot, steps=half_range_steps)
+        loaded_contracts = 0
+        for c in contracts:
+            if str(c.token).startswith("SYN_"):
+                continue
+            try:
+                opt_df = angel_client.fetch_historical_data(
+                    token=str(c.token),
+                    interval=interval,
+                    from_date=from_date,
+                    to_date=to_date,
+                    exchange="NFO",
+                    tradingsymbol=c.symbol,
+                )
+                if opt_df is not None and not opt_df.empty:
+                    qp.load_option_candles(c.symbol, str(c.token), opt_df)
+                    loaded_contracts += 1
+            except Exception:
+                continue
+        if loaded_contracts == 0:
+            print(
+                "Note: Angel API returned 0 historical NFO option candles for the requested dates "
+                "(Angel SmartAPI generally only retains candles for active/unexpired NFO contracts). "
+                "Use live Angel WebSocket / webhook data from 09:15 for real option quotes."
+            )
+        return qp
 
     def run_dataframe(
         self,
@@ -22,14 +91,36 @@ class NiftyFNOBacktester:
         algo_names: Optional[List[str]] = None,
         execution_modes: Optional[List[str]] = None,
         sl_tp_presets: Optional[List[str]] = None,
+        timeframes: Optional[List[str]] = None,
         report_dir: str = "backtest_reports",
+        universe: Optional[NiftyUniverse] = None,
+        quote_provider: Optional[QuoteProvider] = None,
+        angel_client=None,
+        quotes_by_ts: Optional[Dict[str, Dict[str, float]]] = None,
+        quotes_df: Optional[pd.DataFrame] = None,
     ) -> pd.DataFrame:
         os.makedirs(report_dir, exist_ok=True)
+        tfs = [parse_timeframe(t)[0] for t in (timeframes or ["1m"])]
+
+        qp = quote_provider or QuoteProvider(angel_client=angel_client)
+        if quotes_df is not None and not quotes_df.empty:
+            for _, row in quotes_df.iterrows():
+                sym = str(row["symbol"]).strip().upper()
+                if sym not in qp.historical_series:
+                    sub = quotes_df[quotes_df["symbol"].str.upper() == sym]
+                    qp.load_option_candles(sym, "", sub)
+
+        ts_quotes = quotes_by_ts if quotes_by_ts is not None else self.build_quotes_by_timestamp(quotes_df)
+
         engines = StrategyFactory.generate_matrix(
             config=self.config,
             algo_names=algo_names,
             execution_modes=execution_modes,
             sl_tp_presets=sl_tp_presets,
+            timeframes=tfs,
+            universe=universe,
+            quote_provider=qp,
+            angel_client=angel_client,
             isolated_ledgers=True,
             ledger_root=os.path.join(report_dir, "trades"),
             reset_ledgers=True,
@@ -37,20 +128,31 @@ class NiftyFNOBacktester:
             sync_every_bar=False,
         )
 
-        rows = []
-        for idx, row in df.iterrows():
-            candle = {
-                "timestamp": str(row["timestamp"]),
-                "open": float(row["open"]),
-                "high": float(row["high"]),
-                "low": float(row["low"]),
-                "close": float(row["close"]),
-                "volume": float(row.get("volume", 0.0) or 0.0),
-            }
-            for eng in engines.values():
-                eng.on_candle(candle)
+        tf_dfs: Dict[str, pd.DataFrame] = {tf: resample_ohlc_dataframe(df, tf) for tf in tfs}
+        engines_by_tf: Dict[str, List] = {}
+        for eng in engines.values():
+            engines_by_tf.setdefault(eng.timeframe, []).append(eng)
 
-        last_ts = str(df.iloc[-1]["timestamp"]) if not df.empty else None
+        for tf, tf_df in tf_dfs.items():
+            tf_engines = engines_by_tf.get(tf, [])
+            if not tf_engines or tf_df.empty:
+                continue
+            for _, row in tf_df.iterrows():
+                ts_str = str(row["timestamp"])[:19].replace("T", " ")
+                candle = {
+                    "timestamp": ts_str,
+                    "open": float(row["open"]),
+                    "high": float(row["high"]),
+                    "low": float(row["low"]),
+                    "close": float(row["close"]),
+                    "volume": float(row.get("volume", 0.0) or 0.0),
+                }
+                bar_quotes = ts_quotes.get(ts_str) or ts_quotes.get(ts_str[:16])
+                for eng in tf_engines:
+                    eng.on_candle(candle, quotes=bar_quotes)
+
+        last_ts = str(df.iloc[-1]["timestamp"])[:19].replace("T", " ") if not df.empty else None
+        rows = []
         for key, eng in engines.items():
             eng.square_off_all(reason="BACKTEST_FINAL_SQUAREOFF", timestamp=last_ts)
             s = eng.get_summary()
@@ -60,6 +162,7 @@ class NiftyFNOBacktester:
                     "algo": s["algo"],
                     "execution_mode": s["execution_mode"],
                     "sl_tp_preset": s["sl_tp_preset"],
+                    "timeframe": s.get("timeframe", "1m"),
                     "starting_balance": s["starting_balance"],
                     "final_balance": s["account_value"],
                     "realized_pnl": s["realized_pnl"],
@@ -67,6 +170,7 @@ class NiftyFNOBacktester:
                     "return_pct": s["return_pct"],
                     "closed_trades": s["closed_trades_count"],
                     "win_rate_pct": s["win_rate_pct"],
+                    "rejected_no_quote": len(eng.rejected_trades),
                 }
             )
 
@@ -75,3 +179,44 @@ class NiftyFNOBacktester:
             summary_df = summary_df.sort_values(by="realized_pnl", ascending=False).reset_index(drop=True)
             summary_df.to_csv(os.path.join(report_dir, "summary.csv"), index=False)
         return summary_df
+
+    def run_from_angel_api(
+        self,
+        angel_client,
+        universe: NiftyUniverse,
+        from_date: str,
+        to_date: str,
+        timeframes: Optional[List[str]] = None,
+        algo_names: Optional[List[str]] = None,
+        execution_modes: Optional[List[str]] = None,
+        sl_tp_presets: Optional[List[str]] = None,
+        report_dir: str = "backtest_reports",
+    ) -> pd.DataFrame:
+        tfs = [parse_timeframe(t)[0] for t in (timeframes or ["1m"])]
+        _, _, base_angel_interval = parse_timeframe(tfs[0])
+        # Fetch finest Angel interval available (min 1m) so coarser timeframes can resample cleanly
+        finest_interval = "ONE_MINUTE" if len(tfs) > 1 else base_angel_interval
+        spot_df = angel_client.fetch_historical_data(
+            NIFTY_SPOT_TOKEN, finest_interval, from_date, to_date, exchange="NSE"
+        )
+        if spot_df.empty:
+            return pd.DataFrame()
+        qp = self.fetch_angel_option_candles(
+            angel_client=angel_client,
+            universe=universe,
+            spot_df=spot_df,
+            from_date=from_date,
+            to_date=to_date,
+            interval=finest_interval,
+        )
+        return self.run_dataframe(
+            df=spot_df,
+            algo_names=algo_names,
+            execution_modes=execution_modes,
+            sl_tp_presets=sl_tp_presets,
+            timeframes=tfs,
+            report_dir=report_dir,
+            universe=universe,
+            quote_provider=qp,
+            angel_client=angel_client,
+        )

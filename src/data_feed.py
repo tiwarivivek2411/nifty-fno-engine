@@ -1,13 +1,45 @@
 import threading
 import time
 from datetime import datetime
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
+import pandas as pd
 import requests
 from SmartApi.smartWebSocketV2 import SmartWebSocketV2
 
 from .nifty_universe import NIFTY_SPOT_TOKEN, NiftyUniverse
 
+
+TIMEFRAME_SPECS: Dict[str, Tuple[str, int, str]] = {
+    "10S": ("10s", 10, "ONE_MINUTE"),
+    "TEN_SECOND": ("10s", 10, "ONE_MINUTE"),
+    "15S": ("15s", 15, "ONE_MINUTE"),
+    "FIFTEEN_SECOND": ("15s", 15, "ONE_MINUTE"),
+    "30S": ("30s", 30, "ONE_MINUTE"),
+    "THIRTY_SECOND": ("30s", 30, "ONE_MINUTE"),
+    "1M": ("1m", 60, "ONE_MINUTE"),
+    "1MIN": ("1m", 60, "ONE_MINUTE"),
+    "ONE_MINUTE": ("1m", 60, "ONE_MINUTE"),
+    "3M": ("3m", 180, "THREE_MINUTE"),
+    "3MIN": ("3m", 180, "THREE_MINUTE"),
+    "THREE_MINUTE": ("3m", 180, "THREE_MINUTE"),
+    "5M": ("5m", 300, "FIVE_MINUTE"),
+    "5MIN": ("5m", 300, "FIVE_MINUTE"),
+    "FIVE_MINUTE": ("5m", 300, "FIVE_MINUTE"),
+    "10M": ("10m", 600, "FIVE_MINUTE"),
+    "TEN_MINUTE": ("10m", 600, "FIVE_MINUTE"),
+    "15M": ("15m", 900, "FIFTEEN_MINUTE"),
+    "15MIN": ("15m", 900, "FIFTEEN_MINUTE"),
+    "FIFTEEN_MINUTE": ("15m", 900, "FIFTEEN_MINUTE"),
+    "30M": ("30m", 1800, "THIRTY_MINUTE"),
+    "30MIN": ("30m", 1800, "THIRTY_MINUTE"),
+    "THIRTY_MINUTE": ("30m", 1800, "THIRTY_MINUTE"),
+    "1H": ("1h", 3600, "ONE_HOUR"),
+    "60M": ("1h", 3600, "ONE_HOUR"),
+    "ONE_HOUR": ("1h", 3600, "ONE_HOUR"),
+}
+
+DEFAULT_MULTI_TIMEFRAMES: List[str] = ["30s", "1m", "3m", "5m", "15m"]
 
 INTERVAL_MINUTES = {
     "ONE_MINUTE": 1,
@@ -19,19 +51,82 @@ INTERVAL_MINUTES = {
 }
 
 
+def parse_timeframe(interval: str) -> Tuple[str, int, str]:
+    """
+    Normalizes any timeframe string (e.g. '30s', 'THIRTY_SECOND', '1m', 'ONE_MINUTE', '5m', '15m')
+    into `(canonical_label, bucket_seconds, angel_candle_interval)`.
+    """
+    key = str(interval or "1m").strip().upper()
+    if key in TIMEFRAME_SPECS:
+        return TIMEFRAME_SPECS[key]
+    raise ValueError(
+        f"Unsupported timeframe {interval!r}. Supported: 10s, 15s, 30s, 1m, 3m, 5m, 10m, 15m, 30m, 1h"
+    )
+
+
+def parse_timeframe_list(spec: Optional[str]) -> List[str]:
+    if not spec or not str(spec).strip():
+        return ["1m"]
+    raw = str(spec).strip()
+    if raw.lower() == "all":
+        return list(DEFAULT_MULTI_TIMEFRAMES)
+    out: List[str] = []
+    for part in raw.split(","):
+        p = part.strip()
+        if not p:
+            continue
+        canon, _, _ = parse_timeframe(p)
+        if canon not in out:
+            out.append(canon)
+    return out or ["1m"]
+
+
+def resample_ohlc_dataframe(df: pd.DataFrame, timeframe: str) -> pd.DataFrame:
+    """Resamples 1m/5m OHLCV DataFrame into a coarser timeframe (e.g. 3m, 5m, 15m, 30m, 1h)."""
+    if df is None or df.empty:
+        return pd.DataFrame(columns=["timestamp", "open", "high", "low", "close", "volume"])
+    canon, bucket_secs, _ = parse_timeframe(timeframe)
+    if bucket_secs <= 60:
+        out = df.copy()
+        out["timestamp"] = pd.to_datetime(out["timestamp"])
+        return out.sort_values("timestamp").reset_index(drop=True)
+
+    work = df.copy()
+    work["timestamp"] = pd.to_datetime(work["timestamp"])
+    work = work.sort_values("timestamp").set_index("timestamp")
+    rule = f"{bucket_secs}s"
+    agg = (
+        work.resample(rule, label="left", closed="left")
+        .agg({"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"})
+        .dropna(subset=["open", "close"])
+        .reset_index()
+    )
+    return agg
+
+
 class NiftyTickToCandleAggregator:
-    """Aggregates NIFTY spot ticks into fixed-interval OHLC candles."""
+    """Aggregates NIFTY spot ticks into fixed-interval OHLC candles (30s, 1m, 3m, 5m, 15m, ...)."""
 
     def __init__(self, interval: str = "FIVE_MINUTE", on_candle: Optional[Callable[[dict], None]] = None):
+        canon, bucket_secs, _ = parse_timeframe(interval)
         self.interval = interval
-        self.bucket_minutes = INTERVAL_MINUTES.get(interval, 5)
+        self.timeframe = canon
+        self.bucket_seconds = bucket_secs
+        self.bucket_minutes = max(1, bucket_secs // 60)
         self.on_candle = on_candle
         self.current_bucket: Optional[datetime] = None
         self.current_candle: Optional[dict] = None
 
     def _bucket_start(self, dt: datetime) -> datetime:
-        minute = (dt.minute // self.bucket_minutes) * self.bucket_minutes
-        return dt.replace(minute=minute, second=0, microsecond=0)
+        if self.bucket_seconds < 60:
+            sec = (dt.second // self.bucket_seconds) * self.bucket_seconds
+            return dt.replace(second=sec, microsecond=0)
+        if self.bucket_seconds < 3600:
+            minute = (dt.minute // self.bucket_minutes) * self.bucket_minutes
+            return dt.replace(minute=minute, second=0, microsecond=0)
+        hour_step = max(1, self.bucket_seconds // 3600)
+        hour = (dt.hour // hour_step) * hour_step
+        return dt.replace(hour=hour, minute=0, second=0, microsecond=0)
 
     def process_tick(self, price: float, volume: float = 0.0, ts: Optional[datetime] = None) -> Optional[dict]:
         dt = ts or datetime.now()

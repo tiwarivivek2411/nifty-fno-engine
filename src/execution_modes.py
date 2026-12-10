@@ -4,20 +4,23 @@ from typing import Dict, List, Optional
 from .models import ExecutionMode, OptionContract, OrderLeg
 from .nifty_universe import NiftyUniverse
 from .option_pricing import (
-    black_scholes_price,
     estimate_hedged_buy_capital,
     estimate_hedged_sell_margin,
     estimate_naked_sell_margin,
-    years_to_expiry,
 )
+
+
+class MissingOptionQuoteError(RuntimeError):
+    """Raised when no real live or historical Angel NFO option quote is available."""
 
 
 class QuoteProvider:
     """
-    Resolves live NIFTY option premiums in priority order:
-    1. Live quote cache (populated by WebSocket ticks / webhook option chain quotes)
-    2. Angel SmartAPI `ltpData` call (if live Angel client is authenticated)
-    3. Pure-Python Black-Scholes model (for spot-only feeds & backtests)
+    Resolves real NIFTY option premiums without Black-Scholes fabrication:
+    1. Live quote cache (populated by Angel WebSocket ticks / webhook option quotes / bar quotes)
+    2. Preloaded or Angel SmartAPI historical NFO option candles (for real-data backtests)
+    3. Angel SmartAPI `ltpData` call (if live Angel client is authenticated with real NFO tokens)
+    Returns `None` if no real option quote is available.
     """
 
     def __init__(
@@ -25,23 +28,58 @@ class QuoteProvider:
         angel_client=None,
         default_iv: float = 0.14,
         risk_free_rate: float = 0.065,
+        candle_interval: str = "ONE_MINUTE",
     ):
         self.angel_client = angel_client
         self.default_iv = default_iv
         self.risk_free_rate = risk_free_rate
+        self.candle_interval = candle_interval
         self.live_quotes: Dict[str, float] = {}  # symbol or token -> LTP
+        self.historical_series: Dict[str, Dict[str, float]] = {}  # symbol/token -> {ts_str -> close}
+        self._fetched_history_keys: set = set()
 
     def update_quote(self, symbol_or_token: str, ltp: float) -> None:
         if symbol_or_token and ltp > 0:
             self.live_quotes[str(symbol_or_token).upper()] = float(ltp)
 
+    def load_option_candles(self, symbol: str, token: str, df) -> int:
+        if df is None or getattr(df, "empty", True):
+            return 0
+        mapping: Dict[str, float] = {}
+        for _, row in df.iterrows():
+            ts = str(row["timestamp"])[:19].replace("T", " ")
+            px = float(row["close"])
+            if px > 0:
+                mapping[ts] = px
+                mapping[ts[:16]] = px
+        if symbol:
+            self.historical_series[symbol.upper()] = mapping
+        if token:
+            self.historical_series[str(token).upper()] = mapping
+        return len(mapping)
+
+    def _lookup_historical(self, sym_key: str, tok_key: str, current_dt: Optional[datetime]) -> Optional[float]:
+        if current_dt is None:
+            return None
+        ts_full = current_dt.strftime("%Y-%m-%d %H:%M:%S")
+        ts_min = current_dt.strftime("%Y-%m-%d %H:%M")
+        for key in (sym_key, tok_key):
+            series = self.historical_series.get(key)
+            if not series:
+                continue
+            if ts_full in series:
+                return series[ts_full]
+            if ts_min in series:
+                return series[ts_min]
+        return None
+
     def get_option_price(
         self,
         contract: OptionContract,
-        spot_price: float,
+        spot_price: float = 0.0,
         current_dt: Optional[datetime] = None,
         allow_api: bool = True,
-    ) -> float:
+    ) -> Optional[float]:
         sym_key = contract.symbol.upper()
         tok_key = str(contract.token).upper()
         if sym_key in self.live_quotes:
@@ -49,8 +87,30 @@ class QuoteProvider:
         if tok_key in self.live_quotes:
             return self.live_quotes[tok_key]
 
-        if allow_api and self.angel_client and self.angel_client.session_data:
+        hist_px = self._lookup_historical(sym_key, tok_key, current_dt)
+        if hist_px is not None and hist_px > 0:
+            return hist_px
+
+        if allow_api and self.angel_client and getattr(self.angel_client, "session_data", None):
             if not str(contract.token).startswith("SYN_"):
+                if current_dt is not None and (sym_key not in self._fetched_history_keys):
+                    self._fetched_history_keys.add(sym_key)
+                    try:
+                        day_str = current_dt.strftime("%Y-%m-%d")
+                        df = self.angel_client.fetch_historical_data(
+                            token=str(contract.token),
+                            interval=self.candle_interval,
+                            from_date=f"{day_str} 09:15",
+                            to_date=f"{day_str} 15:30",
+                            exchange=contract.exchange,
+                            tradingsymbol=contract.symbol,
+                        )
+                        self.load_option_candles(contract.symbol, str(contract.token), df)
+                        hist_px = self._lookup_historical(sym_key, tok_key, current_dt)
+                        if hist_px is not None and hist_px > 0:
+                            return hist_px
+                    except Exception:
+                        pass
                 try:
                     ltp = self.angel_client.get_ltp(
                         contract.exchange, contract.symbol, contract.token
@@ -62,15 +122,7 @@ class QuoteProvider:
                 except Exception:
                     pass
 
-        t_years = years_to_expiry(contract.expiry, current_dt=current_dt)
-        return black_scholes_price(
-            spot=spot_price,
-            strike=contract.strike,
-            time_years=t_years,
-            option_type=contract.option_type,
-            iv=self.default_iv,
-            rate=self.risk_free_rate,
-        )
+        return None
 
 
 class ExecutionPlanBuilder:
@@ -97,6 +149,19 @@ class ExecutionPlanBuilder:
         self.angel_client = angel_client
         self.hedge_width_steps = int(config.get("nifty", {}).get("hedge_width_steps", 4))
 
+    def _require_price(
+        self,
+        contract: OptionContract,
+        spot_price: float,
+        current_dt: Optional[datetime],
+    ) -> float:
+        px = self.quote_provider.get_option_price(contract, spot_price, current_dt=current_dt)
+        if px is None or px <= 0:
+            raise MissingOptionQuoteError(
+                f"No real option quote available for {contract.symbol} ({contract.token})"
+            )
+        return float(px)
+
     def build_trade_spec(
         self,
         bias: str,
@@ -118,7 +183,7 @@ class ExecutionPlanBuilder:
             main_contract = self.universe.resolve_option_contract(
                 spot_price, opt_type, strike_offset=strike_offset, expiry=expiry, ref_date=current_dt
             )
-            price = self.quote_provider.get_option_price(main_contract, spot_price, current_dt=current_dt)
+            price = self._require_price(main_contract, spot_price, current_dt)
             lot = main_contract.lot_size
             cost_per_lot = round(price * lot, 2)
             return {
@@ -159,8 +224,8 @@ class ExecutionPlanBuilder:
                 expiry=expiry or long_contract.expiry,
                 ref_date=current_dt,
             )
-            long_price = self.quote_provider.get_option_price(long_contract, spot_price, current_dt=current_dt)
-            short_price = self.quote_provider.get_option_price(short_contract, spot_price, current_dt=current_dt)
+            long_price = self._require_price(long_contract, spot_price, current_dt)
+            short_price = self._require_price(short_contract, spot_price, current_dt)
             lot = long_contract.lot_size
 
             cap = estimate_hedged_buy_capital(
@@ -230,12 +295,8 @@ class ExecutionPlanBuilder:
                 expiry=expiry or short_contract.expiry,
                 ref_date=current_dt,
             )
-            long_price = self.quote_provider.get_option_price(
-                long_hedge_contract, spot_price, current_dt=current_dt
-            )
-            short_price = self.quote_provider.get_option_price(
-                short_contract, spot_price, current_dt=current_dt
-            )
+            long_price = self._require_price(long_hedge_contract, spot_price, current_dt)
+            short_price = self._require_price(short_contract, spot_price, current_dt)
             lot = short_contract.lot_size
 
             spread = estimate_hedged_sell_margin(

@@ -34,16 +34,31 @@ def test_engine_state_restores_across_restarts_for_month_long_run(tmp_path):
         auto_square_off=False,
     )
 
-    # Open position, close it for profit, then open a second carry-forward position
-    eng1.apply_external_signal("BULLISH", 24000.0, timestamp="2025-03-24 09:30:00")
+    # Open position with real quotes, close it for profit, then open a second carry-forward position
+    eng1.apply_external_signal(
+        "BULLISH",
+        24000.0,
+        timestamp="2025-03-24 09:30:00",
+        quotes={"NIFTY27MAR2523800PE": 60.0, "NIFTY27MAR2524000PE": 140.0},
+    )
     assert len(eng1.open_positions) == 1
-    eng1.apply_external_signal("EXIT", 24150.0, timestamp="2025-03-24 10:30:00")
+    eng1.apply_external_signal(
+        "EXIT",
+        24150.0,
+        timestamp="2025-03-24 10:30:00",
+        quotes={"NIFTY27MAR2523800PE": 30.0, "NIFTY27MAR2524000PE": 80.0},
+    )
     assert len(eng1.open_positions) == 0
     saved_realized = eng1.realized_pnl
     saved_charges = eng1.total_charges
     assert eng1.closed_trades_count == 1
 
-    eng1.apply_external_signal("BEARISH", 24150.0, timestamp="2025-03-24 14:00:00")
+    eng1.apply_external_signal(
+        "BEARISH",
+        24150.0,
+        timestamp="2025-03-24 14:00:00",
+        quotes={"NIFTY27MAR2524350CE": 55.0, "NIFTY27MAR2524150CE": 135.0},
+    )
     assert len(eng1.open_positions) == 1
     open_id = eng1.open_positions[0].position_id
 
@@ -87,6 +102,10 @@ def test_bootstrap_live_from_0915_warms_up_prior_days_and_replays_today(tmp_path
         ledger=ledger,
         auto_square_off=False,
     )
+    # Preload live/historical option quotes for strikes in the 23900-24400 range
+    for s in range(23700, 24500, 50):
+        eng.quote_provider.update_quote(f"NIFTY27MAR25{s}CE", 120.0)
+        eng.quote_provider.update_quote(f"NIFTY27MAR25{s}PE", 110.0)
 
     now_dt = datetime(2025, 3, 24, 9, 40)
     rows = []

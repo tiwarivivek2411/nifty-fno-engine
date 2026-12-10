@@ -1,8 +1,39 @@
 from datetime import datetime
 from unittest.mock import MagicMock
 
-from src.data_feed import AngelNiftyWebSocketFeed, NiftyTickToCandleAggregator
+from src.data_feed import (
+    AngelNiftyWebSocketFeed,
+    NiftyTickToCandleAggregator,
+    parse_timeframe,
+    parse_timeframe_list,
+)
 from src.nifty_universe import NIFTY_SPOT_TOKEN, NiftyUniverse
+
+
+def test_tick_to_candle_aggregator_30s_and_multi_timeframe_parsing():
+    assert parse_timeframe("30s") == ("30s", 30, "ONE_MINUTE")
+    assert parse_timeframe("1m") == ("1m", 60, "ONE_MINUTE")
+    assert parse_timeframe("3m") == ("3m", 180, "THREE_MINUTE")
+    assert parse_timeframe("5m") == ("5m", 300, "FIVE_MINUTE")
+    assert parse_timeframe("15m") == ("15m", 900, "FIFTEEN_MINUTE")
+    assert parse_timeframe_list("all") == ["30s", "1m", "3m", "5m", "15m"]
+
+    emitted_30s = []
+    agg_30s = NiftyTickToCandleAggregator(interval="30s", on_candle=emitted_30s.append)
+    agg_30s.process_tick(24000.0, volume=10, ts=datetime(2025, 3, 24, 9, 15, 5))
+    agg_30s.process_tick(24015.0, volume=5, ts=datetime(2025, 3, 24, 9, 15, 28))
+    assert len(emitted_30s) == 0
+
+    # Roll into 09:15:30 bucket -> emits 09:15:00 30s candle
+    agg_30s.process_tick(24010.0, volume=8, ts=datetime(2025, 3, 24, 9, 15, 32))
+    assert len(emitted_30s) == 1
+    assert emitted_30s[0]["timestamp"] == "2025-03-24 09:15:00"
+    assert emitted_30s[0]["high"] == 24015.0
+
+    # Roll into 09:16:00 bucket -> emits 09:15:30 30s candle
+    agg_30s.process_tick(24020.0, volume=4, ts=datetime(2025, 3, 24, 9, 16, 1))
+    assert len(emitted_30s) == 2
+    assert emitted_30s[1]["timestamp"] == "2025-03-24 09:15:30"
 
 
 def test_tick_to_candle_aggregator_rollover():

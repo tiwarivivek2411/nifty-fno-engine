@@ -122,7 +122,13 @@ def test_webhook_accepts_hedge_leg_ticks_and_spot_aliases_and_concurrency(tmp_pa
 
     r_sig = client.post(
         "/webhook/signal",
-        json={"symbol": "NIFTY", "bias": "BULLISH", "spot_price": 24000.0, "timestamp": "2025-03-24 10:05:00"},
+        json={
+            "symbol": "NIFTY",
+            "bias": "BULLISH",
+            "spot_price": 24000.0,
+            "option_quotes": {"NIFTY27MAR2523800PE": 60.0, "NIFTY27MAR2524000PE": 140.0},
+            "timestamp": "2025-03-24 10:05:00",
+        },
     )
     assert r_sig.status_code == 200
     assert len(eng.open_positions) == 1
@@ -155,3 +161,45 @@ def test_webhook_accepts_hedge_leg_ticks_and_spot_aliases_and_concurrency(tmp_pa
     assert len(lb) == 1
     assert lb[0]["rank"] == 1
     assert lb[0]["strategy_key"] == "hs"
+
+
+def test_webhook_multi_timeframe_tick_aggregation(tmp_path):
+    cfg = _load_cfg()
+    engines = StrategyFactory.generate_matrix(
+        config=cfg,
+        algo_names=["supertrend"],
+        execution_modes=["PLAIN_OPTION_BUY"],
+        sl_tp_presets=["FIXED_15X"],
+        timeframes=["30s", "1m", "5m"],
+        ledger_root=str(tmp_path / "mtf"),
+        reset_ledgers=True,
+    )
+    app = create_webhook_app(engines=engines, interval="1m")
+    client = app.test_client()
+
+    r_h = client.get("/health").get_json()
+    assert set(r_h["timeframes"]) == {"30s", "1m", "5m"}
+
+    # Tick at 09:15:10 -> opens initial buckets
+    r1 = client.post(
+        "/webhook/tick",
+        json={"symbol": "NIFTY", "ltp": 24000.0, "timestamp": "2025-03-24 09:15:10"},
+    ).get_json()
+    assert r1["completed_candles"] == {}
+
+    # Tick at 09:15:35 -> closes 30s bucket only!
+    r2 = client.post(
+        "/webhook/tick",
+        json={"symbol": "NIFTY", "ltp": 24010.0, "timestamp": "2025-03-24 09:15:35"},
+    ).get_json()
+    assert "30s" in r2["completed_candles"]
+    assert "1m" not in r2["completed_candles"]
+
+    # Tick at 09:16:05 -> closes 30s AND 1m, while 5m stays open
+    r3 = client.post(
+        "/webhook/tick",
+        json={"symbol": "NIFTY", "ltp": 24020.0, "timestamp": "2025-03-24 09:16:05"},
+    ).get_json()
+    assert "30s" in r3["completed_candles"]
+    assert "1m" in r3["completed_candles"]
+    assert "5m" not in r3["completed_candles"]

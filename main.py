@@ -15,10 +15,12 @@ from src.data_feed import (
     AngelNiftyWebSocketFeed,
     NiftyTickToCandleAggregator,
     WebhookDispatcher,
+    parse_timeframe,
+    parse_timeframe_list,
+    resample_ohlc_dataframe,
 )
 from src.nifty_universe import NIFTY_SPOT_TOKEN, NiftyUniverse
 from src.option_pricing import (
-    black_scholes_price,
     estimate_hedged_sell_margin,
     estimate_naked_sell_margin,
 )
@@ -125,8 +127,10 @@ def build_engines_from_args(args, config: dict, angel_client=None, universe=None
         if args.sl_tp == "all"
         else [args.sl_tp]
     )
+    raw_interval = args.interval or config.get("webhook", {}).get("interval", "ONE_MINUTE")
+    timeframes = parse_timeframe_list(raw_interval)
 
-    if len(algos) == 1 and len(modes) == 1 and len(presets) == 1:
+    if len(algos) == 1 and len(modes) == 1 and len(presets) == 1 and len(timeframes) == 1:
         eng = StrategyFactory.build_engine(
             algo_name=algos[0],
             execution_mode=modes[0],
@@ -136,6 +140,7 @@ def build_engines_from_args(args, config: dict, angel_client=None, universe=None
             angel_client=angel_client,
             strike_offset=args.strike_offset,
             restore_state=True,
+            timeframe=timeframes[0],
         )
         return {f"{algos[0]}__{modes[0]}__{presets[0]}": eng}
 
@@ -144,6 +149,7 @@ def build_engines_from_args(args, config: dict, angel_client=None, universe=None
         algo_names=algos,
         execution_modes=modes,
         sl_tp_presets=presets,
+        timeframes=timeframes,
         universe=universe,
         angel_client=angel_client,
         isolated_ledgers=True,
@@ -161,7 +167,8 @@ def bootstrap_live_from_0915(
     now_dt: Optional[datetime] = None,
 ) -> dict:
     """
-    Fetches historical NIFTY Spot candles up to `now_dt`:
+    Fetches historical NIFTY Spot candles up to `now_dt` at `ONE_MINUTE` (or requested Angel
+    granularity), resamples per engine timeframe (e.g. 1m, 3m, 5m, 15m; 30s warms up on 1m):
     - Prior days (< today 09:15) warm up algorithm indicators without trading past days.
     - Today's candles (>= today 09:15) replay through engines (when `replay_today=True`
       and not already processed in restored state) so live status reflects 09:15 onward.
@@ -171,44 +178,55 @@ def bootstrap_live_from_0915(
     warmup_start = (today_open - timedelta(days=warmup_days)).strftime("%Y-%m-%d 09:15")
     end_str = ref_now.strftime("%Y-%m-%d %H:%M")
 
+    tfs = sorted({getattr(eng, "timeframe", parse_timeframe(interval)[0]) for eng in engines.values()})
+    base_angel_interval = "ONE_MINUTE" if len(tfs) > 1 or parse_timeframe(tfs[0])[1] < 60 else parse_timeframe(tfs[0])[2]
+
     df = client.fetch_historical_data(
         NIFTY_SPOT_TOKEN,
-        interval,
+        base_angel_interval,
         warmup_start,
         end_str,
         exchange="NSE",
         use_cache=False,
     )
     if df is None or df.empty:
-        return {"warmup_candles": 0, "today_candles": 0, "replayed_trades": 0}
+        return {"warmup_candles": 0, "today_candles": 0, "replayed_candles": 0}
+
+    engines_by_tf: Dict[str, list] = {}
+    for eng in engines.values():
+        engines_by_tf.setdefault(getattr(eng, "timeframe", "1m"), []).append(eng)
 
     warmup_count = 0
     today_count = 0
     replayed_count = 0
 
-    for _, row in df.iterrows():
-        ts_val = pd.to_datetime(row["timestamp"]).to_pydatetime().replace(tzinfo=None)
-        candle = {
-            "timestamp": ts_val.strftime("%Y-%m-%d %H:%M:%S"),
-            "open": float(row["open"]),
-            "high": float(row["high"]),
-            "low": float(row["low"]),
-            "close": float(row["close"]),
-            "volume": float(row.get("volume", 0.0) or 0.0),
-        }
-        if ts_val < today_open:
-            warmup_count += 1
-            for eng in engines.values():
-                eng.algorithm.on_data(candle)
-        else:
-            today_count += 1
-            for eng in engines.values():
-                already_seen = bool(eng.last_timestamp and candle["timestamp"] <= eng.last_timestamp)
-                if replay_today and not already_seen:
-                    eng.on_candle(candle)
-                    replayed_count += 1
-                else:
+    for tf, tf_engines in engines_by_tf.items():
+        tf_df = resample_ohlc_dataframe(df, tf) if parse_timeframe(tf)[1] > 60 else df
+        for _, row in tf_df.iterrows():
+            ts_val = pd.to_datetime(row["timestamp"]).to_pydatetime().replace(tzinfo=None)
+            candle = {
+                "timestamp": ts_val.strftime("%Y-%m-%d %H:%M:%S"),
+                "open": float(row["open"]),
+                "high": float(row["high"]),
+                "low": float(row["low"]),
+                "close": float(row["close"]),
+                "volume": float(row.get("volume", 0.0) or 0.0),
+            }
+            if ts_val < today_open:
+                if tf == tfs[0]:
+                    warmup_count += 1
+                for eng in tf_engines:
                     eng.algorithm.on_data(candle)
+            else:
+                if tf == tfs[0]:
+                    today_count += 1
+                for eng in tf_engines:
+                    already_seen = bool(eng.last_timestamp and candle["timestamp"] <= eng.last_timestamp)
+                    if replay_today and not already_seen:
+                        eng.on_candle(candle)
+                        replayed_count += 1
+                    else:
+                        eng.algorithm.on_data(candle)
 
     return {
         "warmup_candles": warmup_count,
@@ -218,12 +236,12 @@ def bootstrap_live_from_0915(
 
 
 def run_margin_demo(spot: float = 24000.0, config: dict = None) -> None:
-    lot = int((config or {}).get("nifty", {}).get("lot_size", 75))
-    t = 5.0 / 365.0
+    lot = int((config or {}).get("nifty", {}).get("lot_size", 65))
     short_strike = float(round(spot / 50) * 50)
     hedge_strike = short_strike - 200.0  # Bull Put Spread hedge 200 pts OTM
-    short_px = black_scholes_price(spot, short_strike, t, "PE")
-    hedge_px = black_scholes_price(spot, hedge_strike, t, "PE")
+    # Illustrative real market quotes for spread margin demonstration (no Black-Scholes)
+    short_px = 145.0
+    hedge_px = 65.0
     naked = estimate_naked_sell_margin(spot, short_strike, "PE", lot, short_px)
     hedged = estimate_hedged_sell_margin(short_strike, hedge_strike, short_px, hedge_px, lot)
     print(f"NIFTY Spot={spot}, Lot={lot}")
@@ -307,10 +325,16 @@ def main():
     )
     parser.add_argument("--host", default=None)
     parser.add_argument("--port", type=int, default=None)
-    parser.add_argument("--csv", default=None, help="CSV path for offline NIFTY backtest")
+    parser.add_argument("--csv", default=None, help="CSV path for offline NIFTY spot backtest")
+    parser.add_argument("--quotes-csv", default=None, help="Optional CSV path with real NFO option candles (timestamp,symbol,close)")
     parser.add_argument("--from-date", default="2024-01-01 09:15")
     parser.add_argument("--to-date", default="2024-01-15 15:30")
-    parser.add_argument("--interval", default=None, help="Candle interval (default from config: ONE_MINUTE)")
+    parser.add_argument(
+        "--interval",
+        default=None,
+        help="Timeframe(s): 30s, 1m, 3m, 5m, 15m, 30m, 1h, comma-separated (e.g. 30s,1m,3m,5m,15m), or 'all'",
+    )
+    parser.add_argument("--chain-steps", type=int, default=6, help="ATM +/- N strikes to stream live option quotes")
     parser.add_argument("--no-bootstrap", action="store_true", help="Skip 09:15 historical warmup/replay in live mode")
     parser.add_argument("--no-replay-today", action="store_true", help="Warm up only without replaying today's 09:15 candles")
     parser.add_argument("--no-status-server", action="store_true", help="Disable HTTP status/webhook server in live mode")
@@ -319,12 +343,14 @@ def main():
 
     config = load_config(args.config)
     interval = args.interval or config.get("webhook", {}).get("interval", "ONE_MINUTE")
+    timeframes = parse_timeframe_list(interval)
     totp_cfg = config.get("totp_notifications", {})
 
     if args.mode == "list-algos":
         print("Algorithms (10):", StrategyFactory.list_algorithms())
         print("Execution Modes (3):", StrategyFactory.list_execution_modes())
         print("SL/TP Presets (10x-20x):", StrategyFactory.list_sl_tp_presets(config))
+        print("Timeframes:", StrategyFactory.list_timeframes(), "(plus 10s, 15s, 30m, 1h, or 'all')")
         return
 
     if args.mode == "margin-demo":
@@ -418,8 +444,20 @@ def main():
 
     if args.mode == "backtest":
         bt = NiftyFNOBacktester(config)
+        algos = StrategyFactory.list_algorithms() if args.algo == "all" else [args.algo]
+        modes = StrategyFactory.list_execution_modes() if args.exec_mode == "all" else [args.exec_mode]
+        presets = StrategyFactory.list_sl_tp_presets(config) if args.sl_tp == "all" else [args.sl_tp]
         if args.csv:
             df = pd.read_csv(args.csv)
+            q_df = pd.read_csv(args.quotes_csv) if args.quotes_csv else None
+            summary = bt.run_dataframe(
+                df,
+                algo_names=algos,
+                execution_modes=modes,
+                sl_tp_presets=presets,
+                timeframes=timeframes,
+                quotes_df=q_df,
+            )
         else:
             client = build_angel_client_from_env(
                 totp=args.totp,
@@ -428,13 +466,22 @@ def main():
                 prompt_totp=args.prompt_totp,
                 cred_config_path=args.cred_config,
             )
-            df = client.fetch_historical_data(
-                NIFTY_SPOT_TOKEN, interval, args.from_date, args.to_date, exchange="NSE"
+            universe = NiftyUniverse(
+                lot_size=int(config["nifty"]["lot_size"]),
+                strike_step=int(config["nifty"]["strike_step"]),
+                expiry_weekday=int(config["nifty"]["expiry_weekday"]),
             )
-        algos = StrategyFactory.list_algorithms() if args.algo == "all" else [args.algo]
-        modes = StrategyFactory.list_execution_modes() if args.exec_mode == "all" else [args.exec_mode]
-        presets = StrategyFactory.list_sl_tp_presets(config) if args.sl_tp == "all" else [args.sl_tp]
-        summary = bt.run_dataframe(df, algo_names=algos, execution_modes=modes, sl_tp_presets=presets)
+            universe.load_scrip_master(download=True)
+            summary = bt.run_from_angel_api(
+                angel_client=client,
+                universe=universe,
+                from_date=args.from_date,
+                to_date=args.to_date,
+                timeframes=timeframes,
+                algo_names=algos,
+                execution_modes=modes,
+                sl_tp_presets=presets,
+            )
         print(summary.head(20).to_string(index=False))
         return
 
@@ -522,24 +569,51 @@ def main():
                 f"today={boot['today_candles']} candles, replayed={boot['replayed_candles']}"
             )
 
-        feed_holder = {"feed": None}
+        feed_holder = {"feed": None, "last_chain_atm": None}
 
-        def on_completed_candle(candle: dict):
-            tokens_to_watch = []
-            for eng in engines.values():
-                eng.on_candle(candle)
-                for pos in eng.open_positions:
-                    for leg in pos.legs:
-                        tokens_to_watch.append(leg.contract.token)
-            if feed_holder["feed"] and tokens_to_watch:
-                feed_holder["feed"].subscribe_fno_tokens(tokens_to_watch)
+        def _subscribe_chain_around_spot(spot_val: float):
+            if not feed_holder["feed"] or spot_val <= 0:
+                return
+            atm = universe.get_atm_strike(spot_val)
+            prev_atm = feed_holder["last_chain_atm"]
+            if prev_atm is None or abs(atm - prev_atm) >= universe.strike_step * 2:
+                feed_holder["last_chain_atm"] = atm
+                chain_tokens = [
+                    str(c.token)
+                    for c in universe.get_option_chain_contracts(spot_val, steps=args.chain_steps)
+                    if not str(c.token).startswith("SYN_")
+                ]
+                if chain_tokens:
+                    feed_holder["feed"].subscribe_fno_tokens(chain_tokens)
 
-        agg = NiftyTickToCandleAggregator(interval=interval, on_candle=on_completed_candle)
+        engines_by_tf: Dict[str, list] = {}
+        for eng in engines.values():
+            engines_by_tf.setdefault(getattr(eng, "timeframe", timeframes[0]), []).append(eng)
+
+        aggregators = []
+        for tf, tf_engines in engines_by_tf.items():
+            def _make_candle_cb(target_engines):
+                def on_completed_candle(candle: dict):
+                    tokens_to_watch = []
+                    for eng in target_engines:
+                        eng.on_candle(candle)
+                        for pos in eng.open_positions:
+                            for leg in pos.legs:
+                                tokens_to_watch.append(leg.contract.token)
+                    if feed_holder["feed"] and tokens_to_watch:
+                        feed_holder["feed"].subscribe_fno_tokens(tokens_to_watch)
+                    _subscribe_chain_around_spot(float(candle.get("close", 0.0)))
+                return on_completed_candle
+            aggregators.append(
+                NiftyTickToCandleAggregator(interval=tf, on_candle=_make_candle_cb(tf_engines))
+            )
 
         def on_spot_tick(ltp: float, raw: dict):
+            _subscribe_chain_around_spot(ltp)
             for eng in engines.values():
                 eng.on_tick(ltp)
-            agg.process_tick(ltp)
+            for agg in aggregators:
+                agg.process_tick(ltp)
 
         def on_fno_tick(symbol: str, ltp: float, raw: dict):
             for eng in engines.values():
@@ -559,10 +633,17 @@ def main():
             for pos in eng.open_positions
             for leg in pos.legs
         ]
+        last_known_spot = max((eng.last_spot for eng in engines.values()), default=0.0)
+        if last_known_spot > 0:
+            initial_tokens.extend(
+                str(c.token)
+                for c in universe.get_option_chain_contracts(last_known_spot, steps=args.chain_steps)
+                if not str(c.token).startswith("SYN_")
+            )
         feed = AngelNiftyWebSocketFeed(
             angel_client=client,
             universe=universe,
-            fno_tokens=initial_tokens,
+            fno_tokens=list(dict.fromkeys(initial_tokens)),
             on_spot_tick=on_spot_tick,
             on_fno_tick=on_fno_tick,
             webhook_dispatcher=dispatcher,
@@ -571,7 +652,7 @@ def main():
         if not feed.start():
             print("Failed to start Angel WebSocket feed.")
             return
-        print(f"Live NIFTY F&O Paper Trading ({interval}) running ({len(engines)} engines). Press Ctrl+C to exit.")
+        print(f"Live NIFTY F&O Paper Trading ({','.join(timeframes)}) running ({len(engines)} engines). Press Ctrl+C to exit.")
         try:
             while True:
                 time.sleep(60)

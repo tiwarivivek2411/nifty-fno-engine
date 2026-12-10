@@ -1,6 +1,7 @@
 from typing import Dict, List, Optional
 
 from .algorithms import ALGO_REGISTRY
+from .data_feed import DEFAULT_MULTI_TIMEFRAMES, parse_timeframe
 from .engine import PaperTradingEngine
 from .models import ExecutionMode
 from .nifty_universe import NiftyUniverse
@@ -29,6 +30,10 @@ class StrategyFactory:
         return list(config.get("risk_management", {}).get("sl_tp_presets", {}).keys())
 
     @staticmethod
+    def list_timeframes() -> List[str]:
+        return list(DEFAULT_MULTI_TIMEFRAMES)
+
+    @staticmethod
     def build_engine(
         algo_name: str,
         execution_mode: str,
@@ -42,6 +47,7 @@ class StrategyFactory:
         auto_square_off: bool = True,
         restore_state: bool = True,
         sync_every_bar: bool = True,
+        timeframe: str = "1m",
     ) -> PaperTradingEngine:
         if algo_name not in ALGO_REGISTRY:
             raise ValueError(f"Unknown algorithm {algo_name!r}. Available: {sorted(ALGO_REGISTRY.keys())}")
@@ -60,6 +66,7 @@ class StrategyFactory:
             auto_square_off=auto_square_off,
             restore_state=restore_state,
             sync_every_bar=sync_every_bar,
+            timeframe=timeframe,
         )
 
     @staticmethod
@@ -77,10 +84,13 @@ class StrategyFactory:
         strike_offset: str = "ATM",
         restore_state: bool = True,
         sync_every_bar: bool = True,
+        timeframes: Optional[List[str]] = None,
     ) -> Dict[str, PaperTradingEngine]:
         algos = algo_names or list(ALGO_REGISTRY.keys())
         modes = execution_modes or [m.value for m in ExecutionMode]
         presets = sl_tp_presets or list(config.get("risk_management", {}).get("sl_tp_presets", {}).keys())
+        tfs = [parse_timeframe(t)[0] for t in (timeframes or ["1m"])]
+        multi_tf = len(tfs) > 1
 
         engines: Dict[str, PaperTradingEngine] = {}
         shared_qp = quote_provider or QuoteProvider(
@@ -95,37 +105,39 @@ class StrategyFactory:
         )
         starting_bal = float(config.get("account", {}).get("starting_balance", 1_000_000.0))
 
-        for a in algos:
-            for m in modes:
-                for p in presets:
-                    key = f"{a}__{m}__{p}"
-                    ledger = None
-                    if isolated_ledgers:
-                        ledger = PaperTradeLedger(
-                            starting_balance=starting_bal,
-                            csv_path=f"{ledger_root}/{key}.csv",
-                            jsonl_path=f"{ledger_root}/{key}.jsonl",
-                            state_path=f"{ledger_root}/{key}_state.json",
-                            reset_on_init=reset_ledgers,
+        for tf in tfs:
+            for a in algos:
+                for m in modes:
+                    for p in presets:
+                        key = f"{a}__{m}__{p}__{tf}" if multi_tf else f"{a}__{m}__{p}"
+                        ledger = None
+                        if isolated_ledgers:
+                            ledger = PaperTradeLedger(
+                                starting_balance=starting_bal,
+                                csv_path=f"{ledger_root}/{key}.csv",
+                                jsonl_path=f"{ledger_root}/{key}.jsonl",
+                                state_path=f"{ledger_root}/{key}_state.json",
+                                reset_on_init=reset_ledgers,
+                            )
+                        engines[key] = StrategyFactory.build_engine(
+                            algo_name=a,
+                            execution_mode=m,
+                            sl_tp_preset=p,
+                            config=config,
+                            universe=shared_universe,
+                            quote_provider=shared_qp,
+                            ledger=ledger,
+                            angel_client=angel_client,
+                            strike_offset=strike_offset,
+                            restore_state=restore_state and not reset_ledgers,
+                            sync_every_bar=sync_every_bar,
+                            timeframe=tf,
                         )
-                    engines[key] = StrategyFactory.build_engine(
-                        algo_name=a,
-                        execution_mode=m,
-                        sl_tp_preset=p,
-                        config=config,
-                        universe=shared_universe,
-                        quote_provider=shared_qp,
-                        ledger=ledger,
-                        angel_client=angel_client,
-                        strike_offset=strike_offset,
-                        restore_state=restore_state and not reset_ledgers,
-                        sync_every_bar=sync_every_bar,
-                    )
         return engines
 
     @staticmethod
     def build_leaderboard(engines: Dict[str, PaperTradingEngine]) -> List[dict]:
-        """Ranks engines by total P&L (realized + unrealized) to identify the best algo/mode/SL-TP."""
+        """Ranks engines by total P&L (realized + unrealized) to identify the best algo/mode/SL-TP/timeframe."""
         rows = []
         for key, eng in engines.items():
             s = eng.get_summary()
@@ -136,6 +148,7 @@ class StrategyFactory:
                     "algo": s["algo"],
                     "execution_mode": s["execution_mode"],
                     "sl_tp_preset": s["sl_tp_preset"],
+                    "timeframe": s.get("timeframe", "1m"),
                     "account_value": s["account_value"],
                     "realized_pnl": s["realized_pnl"],
                     "unrealized_pnl": s["unrealized_pnl"],

@@ -28,9 +28,11 @@ A dedicated, standalone algorithmic trading & paper-execution engine strictly fo
    - `ATR_DYNAMIC` (`ATR_DYNAMIC_15X`)
    - `NONE_SIGNAL_ONLY` (`SIGNAL_ONLY`)
 
-6. **Live 1-Minute / Webhooks / Month-Long Persistence (`src/webhook_server.py`, `src/paper_ledger.py`)**
+6. **Live Multi-Timeframe (`30s`, `1m`, `3m`, `5m`, `15m`) / Webhooks / Month-Long Persistence (`src/webhook_server.py`, `src/paper_ledger.py`)**
+   - **Real Option Quotes Only (No Black-Scholes):** Uses live Angel WebSocket option ticks, webhook `option_quotes`, Angel `ltpData`, and real historical `NFO` `getCandleData` candles (if no real option quote is available, the engine skips entry rather than fabricating Black-Scholes prices).
+   - **Multi-Timeframe Engine:** Supports `30s`, `1m`, `3m`, `5m`, `15m`, `30m`, `1h`, comma-separated lists (`--interval 30s,1m,3m,5m,15m`), or `--interval all` simultaneously.
    - Starting account balance: **₹10,00,000 (10 Lakh)**; persists across restarts in `portfolio_state.json`, `paper_trades.csv`, and `trades.jsonl` so you can run continuously for a month to find the best algo.
-   - Live mode (`--mode live`) defaults to `ONE_MINUTE` candles, bootstraps from `09:15` (with prior-day indicator warmup + today replay), streams Angel WebSocket ticks, and exposes live status & leaderboard endpoints on `http://127.0.0.1:5055`.
+   - Live mode (`--mode live`) defaults to `ONE_MINUTE` candles, pre-subscribes ATM ± 6 option strikes on WebSocket, bootstraps from `09:15` (with prior-day indicator warmup + today replay), and exposes live status & leaderboard endpoints on `http://127.0.0.1:5055`.
    - Endpoints: `POST /webhook/tick`, `POST /webhook/candle`, `POST /webhook/signal`, `POST /square-off`, `GET /positions`, `GET /pnl`, `GET /leaderboard`, `GET /paper-trades`, plus mobile TOTP auth endpoints `GET /totp`, `GET /auth/status`, `POST /auth/totp`, and `GET|POST /webhook/whatsapp`.
 
 7. **Daily Morning Phone TOTP Notification & Remote Submission (`src/totp_notifier.py`)**

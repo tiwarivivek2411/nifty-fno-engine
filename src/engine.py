@@ -4,7 +4,8 @@ from datetime import datetime
 from typing import Dict, List, Optional
 
 from .algorithms.base import BaseAlgorithm
-from .execution_modes import ExecutionPlanBuilder, QuoteProvider
+from .data_feed import parse_timeframe
+from .execution_modes import ExecutionPlanBuilder, MissingOptionQuoteError, QuoteProvider
 from .models import (
     ExecutionMode,
     OptionContract,
@@ -45,6 +46,7 @@ class PaperTradingEngine:
         auto_square_off: bool = True,
         restore_state: bool = True,
         sync_every_bar: bool = True,
+        timeframe: str = "1m",
     ):
         self.algorithm = algorithm
         self.execution_mode = (
@@ -59,6 +61,7 @@ class PaperTradingEngine:
         self.auto_square_off = auto_square_off
         self.restore_state = restore_state
         self.sync_every_bar = sync_every_bar
+        self.timeframe = parse_timeframe(timeframe)[0]
 
         nifty_cfg = config.get("nifty", {})
         self.universe = universe or NiftyUniverse(
@@ -146,15 +149,26 @@ class PaperTradingEngine:
             except (TypeError, ValueError):
                 continue
 
-    def _is_expiry_cutoff(self, current_dt: datetime) -> bool:
+    def _is_expiry_cutoff(self, current_dt: datetime, pos: Optional[Position] = None) -> bool:
         if not self.auto_square_off:
             return False
         sq_time = self.config.get("nifty", {}).get("auto_square_off_time", "15:15")
         hh, mm = [int(x) for x in sq_time.split(":")]
         curr_mins = current_dt.hour * 60 + current_dt.minute
         cutoff_mins = hh * 60 + mm
+        if curr_mins < cutoff_mins:
+            return False
+        if pos is not None:
+            for leg in pos.legs:
+                exp_dt = NiftyUniverse.parse_expiry_date(leg.contract.expiry)
+                if exp_dt is not None and exp_dt.date() == current_dt.date():
+                    return True
+        if self.universe.expiries:
+            nearest_dt = NiftyUniverse.parse_expiry_date(self.universe.expiries[0])
+            if nearest_dt is not None:
+                return nearest_dt.date() == current_dt.date()
         exp_weekday = int(self.config.get("nifty", {}).get("expiry_weekday", 3))
-        return current_dt.weekday() == exp_weekday and curr_mins >= cutoff_mins
+        return current_dt.weekday() == exp_weekday
 
     def _position_expired(self, pos: Position, current_dt: datetime) -> bool:
         for leg in pos.legs:
@@ -164,17 +178,19 @@ class PaperTradingEngine:
         return False
 
     def _refresh_open_positions(self, spot_price: float, current_dt: datetime) -> List[Position]:
-        """Updates MTM prices and evaluates SL/TP & expiry auto square-off."""
+        """Updates MTM prices from real quotes and evaluates SL/TP & expiry auto square-off."""
         closed_now: List[Position] = []
         ts_str = current_dt.strftime("%Y-%m-%d %H:%M:%S")
-        is_cutoff = self._is_expiry_cutoff(current_dt)
+        global_cutoff = self._is_expiry_cutoff(current_dt)
 
         for pos in list(self.open_positions):
             pos.current_spot = spot_price
             for leg in pos.legs:
-                leg.current_price = self.quote_provider.get_option_price(
+                px = self.quote_provider.get_option_price(
                     leg.contract, spot_price, current_dt=current_dt
                 )
+                if px is not None and px > 0:
+                    leg.current_price = float(px)
             pos.unrealized_pnl = pos.current_mtm_pnl()
 
             # 1. Check SL/TP
@@ -185,7 +201,8 @@ class PaperTradingEngine:
                 continue
 
             # 2. Check Auto Square-off (15:15 on expiry day or already-expired contract)
-            if self.auto_square_off and (is_cutoff or self._position_expired(pos, current_dt)):
+            pos_cutoff = self._is_expiry_cutoff(current_dt, pos=pos)
+            if self.auto_square_off and (global_cutoff or pos_cutoff or self._position_expired(pos, current_dt)):
                 self._close_position(pos, ts_str, "AUTO_SQUARE_OFF_EXPIRY")
                 closed_now.append(pos)
 
@@ -334,15 +351,26 @@ class PaperTradingEngine:
         current_dt: datetime,
         expiry: Optional[str] = None,
     ) -> Optional[Position]:
-        spec = self.plan_builder.build_trade_spec(
-            bias=bias,
-            execution_mode=self.execution_mode,
-            spot_price=spot_price,
-            strike_offset=self.strike_offset,
-            hedge_width_steps=self.hedge_width_steps,
-            current_dt=current_dt,
-            expiry=expiry,
-        )
+        try:
+            spec = self.plan_builder.build_trade_spec(
+                bias=bias,
+                execution_mode=self.execution_mode,
+                spot_price=spot_price,
+                strike_offset=self.strike_offset,
+                hedge_width_steps=self.hedge_width_steps,
+                current_dt=current_dt,
+                expiry=expiry,
+            )
+        except MissingOptionQuoteError as exc:
+            self.rejected_trades.append(
+                {
+                    "timestamp": ts_str,
+                    "algo": self.algorithm.name,
+                    "mode": self.execution_mode.value,
+                    "reason": str(exc),
+                }
+            )
+            return None
 
         sizing = self.risk_manager.calculate_lots(
             cost_or_margin_per_lot=spec["cost_per_lot"],
@@ -450,6 +478,7 @@ class PaperTradingEngine:
                 "algo": self.algorithm.name,
                 "execution_mode": self.execution_mode.value,
                 "sl_tp_preset": self.sl_tp_preset,
+                "timeframe": self.timeframe,
                 "starting_balance": self.starting_balance,
                 "account_value": self.account_value,
                 "available_margin": self.available_margin,
@@ -528,6 +557,7 @@ class PaperTradingEngine:
             state.get("algo") != self.algorithm.name
             or state.get("execution_mode") != self.execution_mode.value
             or state.get("sl_tp_preset") != self.sl_tp_preset
+            or (state.get("timeframe") and state.get("timeframe") != self.timeframe)
         ):
             return
         try:

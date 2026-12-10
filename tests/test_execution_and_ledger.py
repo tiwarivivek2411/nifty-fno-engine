@@ -1,5 +1,4 @@
 import json
-from datetime import datetime, timedelta
 
 from src.algorithms.base import BaseAlgorithm
 from src.engine import PaperTradingEngine
@@ -46,9 +45,10 @@ def test_hedged_sell_executes_buy_leg_before_sell_leg_and_confirms_pnl_file(tmp_
         auto_square_off=False,
     )
 
-    # Candle 1: Entry Bull Put Spread at spot 24000
+    # Candle 1: Entry Bull Put Spread at spot 24000 (2025-03-27 expiry: 23800 PE @ 65, 24000 PE @ 145)
     res = eng.on_candle(
-        {"timestamp": "2025-03-24 10:00:00", "open": 23990, "high": 24010, "low": 23980, "close": 24000, "volume": 1000}
+        {"timestamp": "2025-03-24 10:00:00", "open": 23990, "high": 24010, "low": 23980, "close": 24000, "volume": 1000},
+        quotes={"NIFTY27MAR2523800PE": 65.0, "NIFTY27MAR2524000PE": 145.0},
     )
     assert res["opened"] is not None
     pos = eng.open_positions[0]
@@ -68,8 +68,12 @@ def test_hedged_sell_executes_buy_leg_before_sell_leg_and_confirms_pnl_file(tmp_
     assert pos.legs[1].leg_role == "MAIN"
     assert pos.legs[0].contract.strike < pos.legs[1].contract.strike  # OTM PE hedge < ATM PE short
 
-    # Rally to 24300 -> both PEs decay -> credit spread profits & hits TP or square off
-    eng.on_tick(24350.0, timestamp="2025-03-24 11:00:00")
+    # Rally to 24350 -> real option quotes decay -> credit spread profits & hits TP or square off
+    eng.on_tick(
+        24350.0,
+        quotes={"NIFTY27MAR2523800PE": 10.0, "NIFTY27MAR2524000PE": 30.0},
+        timestamp="2025-03-24 11:00:00",
+    )
     if eng.open_positions:
         eng.square_off_all("TEST_CLOSE", timestamp="2025-03-24 11:05:00")
 
@@ -120,7 +124,8 @@ def test_plain_option_buy_respects_5_percent_cap_and_sl_tp(tmp_path):
     )
 
     eng.on_candle(
-        {"timestamp": "2025-03-24 10:00:00", "open": 24000, "high": 24010, "low": 23990, "close": 24000, "volume": 500}
+        {"timestamp": "2025-03-24 10:00:00", "open": 24000, "high": 24010, "low": 23990, "close": 24000, "volume": 500},
+        quotes={"NIFTY27MAR2524000CE": 150.0},
     )
     assert len(eng.open_positions) == 1
     pos = eng.open_positions[0]
@@ -154,7 +159,8 @@ def test_hedged_option_buy_and_expiry_auto_squareoff(tmp_path):
     )
     # Thursday 2025-03-27 at 10:00 -> open Bear Put Spread
     eng.on_candle(
-        {"timestamp": "2025-03-27 10:00:00", "open": 24000, "high": 24010, "low": 23990, "close": 24000, "volume": 500}
+        {"timestamp": "2025-03-27 10:00:00", "open": 24000, "high": 24010, "low": 23990, "close": 24000, "volume": 500},
+        quotes={"NIFTY27MAR2524000PE": 140.0, "NIFTY27MAR2523800PE": 55.0},
     )
     assert len(eng.open_positions) == 1
     pos = eng.open_positions[0]
@@ -185,17 +191,45 @@ def test_expiry_cutoff_blocks_new_entry_after_squareoff_time(tmp_path):
         ledger=ledger,
         auto_square_off=True,
     )
-    # Thursday 15:10 -> allowed to open
+    # Thursday 15:10 -> allowed to open with real quote
     r1 = eng.on_candle(
-        {"timestamp": "2025-03-27 15:10:00", "open": 24000, "high": 24010, "low": 23990, "close": 24000, "volume": 500}
+        {"timestamp": "2025-03-27 15:10:00", "open": 24000, "high": 24010, "low": 23990, "close": 24000, "volume": 500},
+        quotes={"NIFTY27MAR2524000CE": 120.0},
     )
     assert r1["opened"] is not None
     assert len(eng.open_positions) == 1
 
     # Thursday 15:20 -> must square off existing AND block opening BEARISH trade at 15:20
     r2 = eng.on_candle(
-        {"timestamp": "2025-03-27 15:20:00", "open": 24000, "high": 24005, "low": 23995, "close": 24000, "volume": 500}
+        {"timestamp": "2025-03-27 15:20:00", "open": 24000, "high": 24005, "low": 23995, "close": 24000, "volume": 500},
+        quotes={"NIFTY27MAR2524000PE": 120.0},
     )
     assert len(eng.open_positions) == 0
     assert r2["opened"] is None
     assert eng.closed_positions[0].exit_reason == "AUTO_SQUARE_OFF_EXPIRY"
+
+
+def test_missing_real_option_quote_does_not_fabricate_black_scholes(tmp_path):
+    cfg = _load_cfg()
+    ledger = PaperTradeLedger(
+        starting_balance=1_000_000.0,
+        csv_path=str(tmp_path / "nq.csv"),
+        jsonl_path=str(tmp_path / "nq.jsonl"),
+        state_path=str(tmp_path / "nq_state.json"),
+    )
+    algo = SequenceAlgo(["BULLISH"])
+    eng = PaperTradingEngine(
+        algorithm=algo,
+        execution_mode=ExecutionMode.PLAIN_OPTION_BUY,
+        sl_tp_preset="FIXED_15X",
+        config=cfg,
+        ledger=ledger,
+        auto_square_off=False,
+    )
+    res = eng.on_candle(
+        {"timestamp": "2025-03-24 10:00:00", "open": 24000, "high": 24010, "low": 23990, "close": 24000, "volume": 500}
+    )
+    assert res["opened"] is None
+    assert len(eng.open_positions) == 0
+    assert len(eng.rejected_trades) == 1
+    assert "No real option quote available" in eng.rejected_trades[0]["reason"]

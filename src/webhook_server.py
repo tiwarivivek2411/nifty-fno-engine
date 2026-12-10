@@ -6,7 +6,7 @@ from typing import Any, Callable, Dict, Optional
 from flask import Flask, jsonify, render_template_string, request
 
 from .angel_client import AngelFNOClient
-from .data_feed import NiftyTickToCandleAggregator
+from .data_feed import NiftyTickToCandleAggregator, parse_timeframe
 from .engine import PaperTradingEngine
 from .nifty_universe import NIFTY_SPOT_TOKEN, is_valid_nifty_spot, validate_nifty_payload
 from .strategy_factory import StrategyFactory
@@ -136,12 +136,25 @@ def create_webhook_app(
     app = Flask(__name__)
     app.config["ENGINES"] = engines
 
-    def _on_aggregated_candle(candle: dict):
-        for eng in engines.values():
-            eng.on_candle(candle)
+    default_tf = parse_timeframe(interval)[0]
+    engines_by_tf: Dict[str, list] = {}
+    for eng in engines.values():
+        tf = getattr(eng, "timeframe", default_tf)
+        engines_by_tf.setdefault(tf, []).append(eng)
+    if not engines_by_tf:
+        engines_by_tf[default_tf] = []
 
-    aggregator = NiftyTickToCandleAggregator(interval=interval, on_candle=_on_aggregated_candle)
-    app.config["AGGREGATOR"] = aggregator
+    aggregators: Dict[str, NiftyTickToCandleAggregator] = {}
+    for tf, tf_engines in engines_by_tf.items():
+        def _make_cb(target_engines):
+            def _cb(candle: dict):
+                for eng in target_engines:
+                    eng.on_candle(candle)
+            return _cb
+        aggregators[tf] = NiftyTickToCandleAggregator(interval=tf, on_candle=_make_cb(tf_engines))
+
+    app.config["AGGREGATORS"] = aggregators
+    app.config["AGGREGATOR"] = aggregators.get(default_tf) or next(iter(aggregators.values()))
     agg_lock = threading.Lock()
 
     def _is_authorized() -> bool:
@@ -230,6 +243,7 @@ def create_webhook_app(
             {
                 "status": "ok",
                 "universe": "NIFTY_FNO_ONLY",
+                "timeframes": sorted(aggregators.keys()),
                 "engines": list(engines.keys()),
             }
         )
@@ -279,19 +293,26 @@ def create_webhook_app(
                 results[name] = eng.on_tick(eff_spot, quotes=quotes, timestamp=ts)
 
         completed_candle = None
+        completed_candles: Dict[str, Optional[dict]] = {}
         if spot > 0:
             vol = float(payload.get("volume", 0.0) or 0.0)
             dt = None
             if ts and engines:
                 dt = next(iter(engines.values()))._parse_dt(ts)
             with agg_lock:
-                completed_candle = aggregator.process_tick(spot, volume=vol, ts=dt)
+                for tf, agg in aggregators.items():
+                    done = agg.process_tick(spot, volume=vol, ts=dt)
+                    if done is not None:
+                        completed_candles[tf] = done
+                        if completed_candle is None:
+                            completed_candle = done
 
         return jsonify(
             {
                 "status": "processed",
                 "symbol": symbol,
                 "completed_candle": completed_candle,
+                "completed_candles": completed_candles,
                 "engines": results,
             }
         )
@@ -323,10 +344,13 @@ def create_webhook_app(
         }
         quotes = payload.get("option_quotes") or {}
         expiry = payload.get("expiry")
+        req_tf = payload.get("timeframe") or payload.get("interval")
+        target_tf = parse_timeframe(str(req_tf))[0] if req_tf else None
 
         results = {
             name: eng.on_candle(candle, quotes=quotes, expiry=expiry)
             for name, eng in engines.items()
+            if target_tf is None or getattr(eng, "timeframe", default_tf) == target_tf
         }
         return jsonify({"status": "processed", "engines": results})
 
