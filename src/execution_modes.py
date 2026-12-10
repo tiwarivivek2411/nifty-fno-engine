@@ -29,13 +29,16 @@ class QuoteProvider:
         default_iv: float = 0.14,
         risk_free_rate: float = 0.065,
         candle_interval: str = "ONE_MINUTE",
+        allow_ltp_fallback: bool = True,
     ):
         self.angel_client = angel_client
         self.default_iv = default_iv
         self.risk_free_rate = risk_free_rate
         self.candle_interval = candle_interval
+        self.allow_ltp_fallback = allow_ltp_fallback
         self.live_quotes: Dict[str, float] = {}  # symbol or token -> LTP
         self.historical_series: Dict[str, Dict[str, float]] = {}  # symbol/token -> {ts_str -> close}
+        self._sorted_history: Dict[str, List[tuple]] = {}  # symbol/token -> sorted [(ts_min_str, price)]
         self._fetched_history_keys: set = set()
 
     def update_quote(self, symbol_or_token: str, ltp: float) -> None:
@@ -53,16 +56,27 @@ class QuoteProvider:
                 mapping[ts] = px
                 mapping[ts[:16]] = px
         if symbol:
-            self.historical_series.setdefault(symbol.upper(), {}).update(mapping)
+            sym_up = symbol.upper()
+            self.historical_series.setdefault(sym_up, {}).update(mapping)
+            self._rebuild_sorted_history(sym_up)
         if token:
-            self.historical_series.setdefault(str(token).upper(), {}).update(mapping)
+            tok_up = str(token).upper()
+            self.historical_series.setdefault(tok_up, {}).update(mapping)
+            self._rebuild_sorted_history(tok_up)
         return len(mapping)
+
+    def _rebuild_sorted_history(self, key: str) -> None:
+        series = self.historical_series.get(key, {})
+        # Keep YYYY-MM-DD HH:MM entries sorted for fast same-day forward-fill
+        pts = sorted((k, v) for k, v in series.items() if len(k) == 16)
+        self._sorted_history[key] = pts
 
     def _lookup_historical(self, sym_key: str, tok_key: str, current_dt: Optional[datetime]) -> Optional[float]:
         if current_dt is None:
             return None
         ts_full = current_dt.strftime("%Y-%m-%d %H:%M:%S")
         ts_min = current_dt.strftime("%Y-%m-%d %H:%M")
+        day_prefix = current_dt.strftime("%Y-%m-%d")
         for key in (sym_key, tok_key):
             series = self.historical_series.get(key)
             if not series:
@@ -71,6 +85,20 @@ class QuoteProvider:
                 return series[ts_full]
             if ts_min in series:
                 return series[ts_min]
+            # Same-day forward-fill up to 15 minutes for illiquid 1m gaps
+            pts = self._sorted_history.get(key)
+            if pts:
+                import bisect
+                idx = bisect.bisect_right(pts, (ts_min, float("inf"))) - 1
+                if idx >= 0:
+                    prev_ts, prev_px = pts[idx]
+                    if prev_ts.startswith(day_prefix):
+                        try:
+                            prev_dt = datetime.strptime(prev_ts, "%Y-%m-%d %H:%M")
+                            if 0 <= (current_dt - prev_dt).total_seconds() <= 900:
+                                return prev_px
+                        except ValueError:
+                            pass
         return None
 
     def get_option_price(
@@ -113,16 +141,17 @@ class QuoteProvider:
                                 return hist_px
                         except Exception:
                             pass
-                try:
-                    ltp = self.angel_client.get_ltp(
-                        contract.exchange, contract.symbol, contract.token
-                    )
-                    if ltp and ltp > 0:
-                        self.live_quotes[sym_key] = ltp
-                        self.live_quotes[tok_key] = ltp
-                        return ltp
-                except Exception:
-                    pass
+                if self.allow_ltp_fallback:
+                    try:
+                        ltp = self.angel_client.get_ltp(
+                            contract.exchange, contract.symbol, contract.token
+                        )
+                        if ltp and ltp > 0:
+                            self.live_quotes[sym_key] = ltp
+                            self.live_quotes[tok_key] = ltp
+                            return ltp
+                    except Exception:
+                        pass
 
         return None
 
@@ -144,11 +173,13 @@ class ExecutionPlanBuilder:
         quote_provider: QuoteProvider,
         config: dict,
         angel_client=None,
+        use_broker_margin: bool = True,
     ):
         self.universe = universe
         self.quote_provider = quote_provider
         self.config = config
         self.angel_client = angel_client
+        self.use_broker_margin = use_broker_margin
         self.hedge_width_steps = int(config.get("nifty", {}).get("hedge_width_steps", 4))
 
     def _require_price(
@@ -230,6 +261,10 @@ class ExecutionPlanBuilder:
             )
             long_price = self._require_price(long_contract, spot_price, current_dt)
             short_price = self._require_price(short_contract, spot_price, current_dt)
+            if long_price < short_price:
+                raise MissingOptionQuoteError(
+                    f"Inverted/illiquid debit spread for {long_contract.symbol} ({long_price}) vs {short_contract.symbol} ({short_price})"
+                )
             lot = long_contract.lot_size
 
             cap = estimate_hedged_buy_capital(
@@ -354,7 +389,7 @@ class ExecutionPlanBuilder:
         raise ValueError(f"Unsupported execution mode: {execution_mode}")
 
     def _try_angel_basket_margin(self, leg_pairs: list, qty: int) -> Optional[float]:
-        if not self.angel_client or not self.angel_client.session_data:
+        if not self.use_broker_margin or not self.angel_client or not self.angel_client.session_data:
             return None
         positions = []
         for side, contract in leg_pairs:

@@ -165,7 +165,9 @@ def estimate_hedged_buy_capital(
     net_debit_per_unit = max(0.05, long_price - short_price)
     net_debit = net_debit_per_unit * qty
     residual_buffer = net_debit * 0.05
-    total_capital = round(net_debit + residual_buffer, 2)
+    # Realistic margin floor so near-zero debit spreads cannot explode lot sizing
+    min_spread_margin = max(spread_width * qty * 0.05, long_price * qty * 0.25)
+    total_capital = round(max(net_debit + residual_buffer, min_spread_margin), 2)
     max_profit = round(max(0.0, spread_width - net_debit_per_unit) * qty, 2)
     return {
         "capital_required": total_capital,

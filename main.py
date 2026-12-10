@@ -586,6 +586,7 @@ def main():
             )
 
         feed_holder = {"feed": None, "last_chain_atm": None}
+        active_min_dtes = sorted({getattr(eng, "min_dte", 0) for eng in engines.values()}) or [0]
 
         def _subscribe_chain_around_spot(spot_val: float):
             if not feed_holder["feed"] or spot_val <= 0:
@@ -594,11 +595,16 @@ def main():
             prev_atm = feed_holder["last_chain_atm"]
             if prev_atm is None or abs(atm - prev_atm) >= universe.strike_step * 2:
                 feed_holder["last_chain_atm"] = atm
-                chain_tokens = [
-                    str(c.token)
-                    for c in universe.get_option_chain_contracts(spot_val, steps=args.chain_steps)
-                    if not str(c.token).startswith("SYN_")
-                ]
+                chain_tokens = []
+                for md in active_min_dtes:
+                    chain_tokens.extend(
+                        str(c.token)
+                        for c in universe.get_option_chain_contracts(
+                            spot_val, steps=args.chain_steps, min_dte=md
+                        )
+                        if not str(c.token).startswith("SYN_")
+                    )
+                chain_tokens = list(dict.fromkeys(chain_tokens))
                 if chain_tokens:
                     feed_holder["feed"].subscribe_fno_tokens(chain_tokens)
 
@@ -651,11 +657,14 @@ def main():
         ]
         last_known_spot = max((eng.last_spot for eng in engines.values()), default=0.0)
         if last_known_spot > 0:
-            initial_tokens.extend(
-                str(c.token)
-                for c in universe.get_option_chain_contracts(last_known_spot, steps=args.chain_steps)
-                if not str(c.token).startswith("SYN_")
-            )
+            for md in active_min_dtes:
+                initial_tokens.extend(
+                    str(c.token)
+                    for c in universe.get_option_chain_contracts(
+                        last_known_spot, steps=args.chain_steps, min_dte=md
+                    )
+                    if not str(c.token).startswith("SYN_")
+                )
         feed = AngelNiftyWebSocketFeed(
             angel_client=client,
             universe=universe,

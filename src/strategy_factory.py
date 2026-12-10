@@ -77,6 +77,7 @@ class StrategyFactory:
         sync_every_bar: bool = True,
         timeframe: str = "1m",
         dte_mode: str = DTEMode.INCLUDE_0DTE.value,
+        use_broker_margin: bool = True,
     ) -> PaperTradingEngine:
         if algo_name not in ALGO_REGISTRY:
             raise ValueError(f"Unknown algorithm {algo_name!r}. Available: {sorted(ALGO_REGISTRY.keys())}")
@@ -97,6 +98,7 @@ class StrategyFactory:
             sync_every_bar=sync_every_bar,
             timeframe=timeframe,
             dte_mode=dte_mode,
+            use_broker_margin=use_broker_margin,
         )
 
     @staticmethod
@@ -116,6 +118,7 @@ class StrategyFactory:
         sync_every_bar: bool = True,
         timeframes: Optional[List[str]] = None,
         dte_modes: Optional[List[str]] = None,
+        use_broker_margin: bool = True,
     ) -> Dict[str, PaperTradingEngine]:
         algos = algo_names or list(ALGO_REGISTRY.keys())
         modes = execution_modes or [m.value for m in ExecutionMode]
@@ -172,6 +175,7 @@ class StrategyFactory:
                                 sync_every_bar=sync_every_bar,
                                 timeframe=tf,
                                 dte_mode=dte,
+                                use_broker_margin=use_broker_margin,
                             )
         return engines
 

@@ -51,7 +51,7 @@ class NiftyFNOBacktester:
         covering the observed spot range across the nearest `expiries_count` expiries.
         Returns a populated `QuoteProvider`.
         """
-        qp = QuoteProvider(angel_client=angel_client, candle_interval=interval)
+        qp = QuoteProvider(angel_client=angel_client, candle_interval=interval, allow_ltp_fallback=False)
         if spot_df is None or spot_df.empty or not universe.contracts:
             return qp
 
@@ -60,7 +60,8 @@ class NiftyFNOBacktester:
         mid_spot = (min_spot + max_spot) / 2.0
         half_range_steps = max(strike_steps, int(round((max_spot - min_spot) / max(universe.strike_step, 1))) + 4)
 
-        active_expiries = universe._active_expiries()[:max(1, expiries_count)]
+        ref_dt = pd.to_datetime(spot_df["timestamp"].iloc[0]).to_pydatetime().replace(tzinfo=None)
+        active_expiries = universe._active_expiries(ref_date=ref_dt)[:max(1, expiries_count)]
         contracts = []
         seen_tokens = set()
         for exp in active_expiries:
@@ -113,7 +114,9 @@ class NiftyFNOBacktester:
         os.makedirs(report_dir, exist_ok=True)
         tfs = [parse_timeframe(t)[0] for t in (timeframes or ["1m"])]
 
-        qp = quote_provider or QuoteProvider(angel_client=angel_client)
+        qp = quote_provider or QuoteProvider(angel_client=angel_client, allow_ltp_fallback=False)
+        if quote_provider is not None:
+            qp.allow_ltp_fallback = False
         if quotes_df is not None and not quotes_df.empty:
             for _, row in quotes_df.iterrows():
                 sym = str(row["symbol"]).strip().upper()
@@ -138,6 +141,7 @@ class NiftyFNOBacktester:
             reset_ledgers=True,
             restore_state=False,
             sync_every_bar=False,
+            use_broker_margin=False,
         )
 
         tf_dfs: Dict[str, pd.DataFrame] = {tf: resample_ohlc_dataframe(df, tf) for tf in tfs}

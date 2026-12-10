@@ -49,6 +49,7 @@ class PaperTradingEngine:
         sync_every_bar: bool = True,
         timeframe: str = "1m",
         dte_mode: str = DTEMode.INCLUDE_0DTE.value,
+        use_broker_margin: bool = True,
     ):
         self.algorithm = algorithm
         self.execution_mode = (
@@ -86,6 +87,7 @@ class PaperTradingEngine:
             quote_provider=self.quote_provider,
             config=config,
             angel_client=angel_client,
+            use_broker_margin=use_broker_margin,
         )
 
         paper_cfg = config.get("paper_trading", {})
