@@ -115,18 +115,17 @@ def build_angel_client_from_env(
     return client
 
 
+def _split_csv_arg(val: str, all_items: list) -> list:
+    raw = str(val or "").strip()
+    if not raw or raw.lower() == "all":
+        return list(all_items)
+    return [x.strip() for x in raw.split(",") if x.strip()]
+
+
 def build_engines_from_args(args, config: dict, angel_client=None, universe=None) -> Dict:
-    algos = StrategyFactory.list_algorithms() if args.algo == "all" else [args.algo]
-    modes = (
-        StrategyFactory.list_execution_modes()
-        if args.exec_mode == "all"
-        else [args.exec_mode]
-    )
-    presets = (
-        StrategyFactory.list_sl_tp_presets(config)
-        if args.sl_tp == "all"
-        else [args.sl_tp]
-    )
+    algos = _split_csv_arg(args.algo, StrategyFactory.list_algorithms())
+    modes = _split_csv_arg(args.exec_mode, StrategyFactory.list_execution_modes())
+    presets = _split_csv_arg(args.sl_tp, StrategyFactory.list_sl_tp_presets(config))
     raw_interval = args.interval or config.get("webhook", {}).get("interval", "ONE_MINUTE")
     timeframes = parse_timeframe_list(raw_interval)
     dte_modes = StrategyFactory.parse_dte_mode_list(getattr(args, "dte_mode", "INCLUDE_0DTE"))
