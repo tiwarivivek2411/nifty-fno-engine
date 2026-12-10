@@ -59,7 +59,7 @@ class PaperTradingEngine:
         )
         self.sl_tp_preset = sl_tp_preset
         self.config = config
-        self.strike_offset = strike_offset
+        self.strike_offset = str(strike_offset or "ATM").strip().upper()
         self.hedge_width_steps = hedge_width_steps
         self.auto_square_off = auto_square_off
         self.restore_state = restore_state
@@ -521,6 +521,7 @@ class PaperTradingEngine:
                 "sl_tp_preset": self.sl_tp_preset,
                 "timeframe": self.timeframe,
                 "dte_mode": self.dte_mode.value,
+                "strike_offset": self.strike_offset,
                 "starting_balance": self.starting_balance,
                 "account_value": self.account_value,
                 "available_margin": self.available_margin,
@@ -601,6 +602,7 @@ class PaperTradingEngine:
             or state.get("sl_tp_preset") != self.sl_tp_preset
             or (state.get("timeframe") and state.get("timeframe") != self.timeframe)
             or (state.get("dte_mode") and state.get("dte_mode") != self.dte_mode.value)
+            or (state.get("strike_offset") and str(state.get("strike_offset")).upper() != self.strike_offset)
         ):
             return
         try:

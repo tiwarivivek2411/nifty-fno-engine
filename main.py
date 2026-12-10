@@ -130,8 +130,16 @@ def build_engines_from_args(args, config: dict, angel_client=None, universe=None
     raw_interval = args.interval or config.get("webhook", {}).get("interval", "ONE_MINUTE")
     timeframes = parse_timeframe_list(raw_interval)
     dte_modes = StrategyFactory.parse_dte_mode_list(getattr(args, "dte_mode", "INCLUDE_0DTE"))
+    strike_offsets = StrategyFactory.parse_strike_offset_list(getattr(args, "strike_offset", "ATM"))
 
-    if len(algos) == 1 and len(modes) == 1 and len(presets) == 1 and len(timeframes) == 1 and len(dte_modes) == 1:
+    if (
+        len(algos) == 1
+        and len(modes) == 1
+        and len(presets) == 1
+        and len(timeframes) == 1
+        and len(dte_modes) == 1
+        and len(strike_offsets) == 1
+    ):
         eng = StrategyFactory.build_engine(
             algo_name=algos[0],
             execution_mode=modes[0],
@@ -139,7 +147,7 @@ def build_engines_from_args(args, config: dict, angel_client=None, universe=None
             config=config,
             universe=universe,
             angel_client=angel_client,
-            strike_offset=args.strike_offset,
+            strike_offset=strike_offsets[0],
             restore_state=True,
             timeframe=timeframes[0],
             dte_mode=dte_modes[0],
@@ -147,6 +155,8 @@ def build_engines_from_args(args, config: dict, angel_client=None, universe=None
         key = f"{algos[0]}__{modes[0]}__{presets[0]}"
         if dte_modes[0] == "NO_0DTE":
             key = f"{key}__NO_0DTE"
+        if strike_offsets[0] != "ATM":
+            key = f"{key}__{strike_offsets[0]}"
         return {key: eng}
 
     return StrategyFactory.generate_matrix(
@@ -156,10 +166,10 @@ def build_engines_from_args(args, config: dict, angel_client=None, universe=None
         sl_tp_presets=presets,
         timeframes=timeframes,
         dte_modes=dte_modes,
+        strike_offsets=strike_offsets,
         universe=universe,
         angel_client=angel_client,
         isolated_ledgers=True,
-        strike_offset=args.strike_offset,
         restore_state=True,
     )
 
@@ -303,7 +313,11 @@ def main():
         default="INCLUDE_0DTE",
         help="INCLUDE_0DTE (includes 0 DTE) | NO_0DTE (never trades 0 DTE) | all (runs both cohorts)",
     )
-    parser.add_argument("--strike-offset", default="ATM")
+    parser.add_argument(
+        "--strike-offset",
+        default="ATM",
+        help="ATM | OTM | ITM | comma-separated (e.g. ATM,OTM,ITM) | all (also supports ITM1/OTM1/...)",
+    )
     parser.add_argument("--totp", default=None, help="6-digit Angel One TOTP")
     parser.add_argument(
         "--login-method",
@@ -362,6 +376,7 @@ def main():
         print(f"Algorithms ({len(algos)}):", algos)
         print("Execution Modes (3):", StrategyFactory.list_execution_modes())
         print("DTE Modes (2):", StrategyFactory.list_dte_modes())
+        print("Strike Offsets (3):", StrategyFactory.list_strike_offsets(), "(or 'all', plus ITM1/OTM1/...)")
         print("SL/TP Presets (10x-20x):", StrategyFactory.list_sl_tp_presets(config))
         print("Timeframes:", StrategyFactory.list_timeframes(), "(plus 10s, 15s, 30m, 1h, or 'all')")
         return
@@ -461,6 +476,7 @@ def main():
         modes = StrategyFactory.list_execution_modes() if args.exec_mode == "all" else [args.exec_mode]
         presets = StrategyFactory.list_sl_tp_presets(config) if args.sl_tp == "all" else [args.sl_tp]
         dte_modes = StrategyFactory.parse_dte_mode_list(args.dte_mode)
+        strike_offsets = StrategyFactory.parse_strike_offset_list(args.strike_offset)
         if args.csv:
             df = pd.read_csv(args.csv)
             q_df = pd.read_csv(args.quotes_csv) if args.quotes_csv else None
@@ -471,6 +487,7 @@ def main():
                 sl_tp_presets=presets,
                 timeframes=timeframes,
                 dte_modes=dte_modes,
+                strike_offsets=strike_offsets,
                 quotes_df=q_df,
             )
         else:
@@ -497,6 +514,7 @@ def main():
                 execution_modes=modes,
                 sl_tp_presets=presets,
                 dte_modes=dte_modes,
+                strike_offsets=strike_offsets,
             )
         print(summary.head(20).to_string(index=False))
         return

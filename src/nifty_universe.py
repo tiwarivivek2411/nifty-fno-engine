@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import re
 from datetime import datetime, timedelta
@@ -104,13 +105,36 @@ class NiftyUniverse:
 
     def get_strike_by_offset(self, spot_price: float, option_type: str, offset: str = "ATM") -> float:
         """
-        offset examples: 'ATM', 'ITM1', 'ITM2', 'OTM1', 'OTM2', 'OTM3', 'OTM4'
+        offset examples:
+        - 'ATM': nearest strike to spot
+        - 'OTM': strike in [spot + 30, spot + 130] for CE, [spot - 130, spot - 30] for PE
+        - 'ITM': strike in [spot - 130, spot - 30] for CE, [spot + 30, spot + 130] for PE
+        - 'ITM1', 'ITM2', 'OTM1', 'OTM2', 'OTM3', 'OTM4': step-based offsets from ATM
         """
         atm = self.get_atm_strike(spot_price)
         opt = option_type.upper()
         off = offset.upper().strip()
         if off == "ATM":
             return atm
+
+        if off in {"OTM", "ITM"}:
+            if opt not in {"CE", "PE"}:
+                return atm
+            is_upper_band = (opt == "CE" and off == "OTM") or (opt == "PE" and off == "ITM")
+            low = spot_price + 30.0 if is_upper_band else spot_price - 130.0
+            high = spot_price + 130.0 if is_upper_band else spot_price - 30.0
+            mid = (low + high) / 2.0
+            step = float(self.strike_step)
+            first = math.ceil(low / step) * step
+            last = math.floor(high / step) * step
+            if first <= last:
+                candidates = []
+                cur = first
+                while cur <= last + 1e-9:
+                    candidates.append(float(round(cur)))
+                    cur += step
+                return min(candidates, key=lambda s: (abs(s - mid), abs(s - spot_price)))
+            return self.get_atm_strike(mid)
 
         m = re.match(r"^(ITM|OTM)(\d+)$", off)
         if not m:
