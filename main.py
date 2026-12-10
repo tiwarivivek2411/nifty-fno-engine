@@ -46,7 +46,7 @@ def build_angel_client_from_env(totp: str = None) -> AngelFNOClient:
     return client
 
 
-def build_engines_from_args(args, config: dict, angel_client=None) -> Dict:
+def build_engines_from_args(args, config: dict, angel_client=None, universe=None) -> Dict:
     algos = StrategyFactory.list_algorithms() if args.algo == "all" else [args.algo]
     modes = (
         StrategyFactory.list_execution_modes()
@@ -65,6 +65,7 @@ def build_engines_from_args(args, config: dict, angel_client=None) -> Dict:
             execution_mode=modes[0],
             sl_tp_preset=presets[0],
             config=config,
+            universe=universe,
             angel_client=angel_client,
             strike_offset=args.strike_offset,
         )
@@ -75,8 +76,10 @@ def build_engines_from_args(args, config: dict, angel_client=None) -> Dict:
         algo_names=algos,
         execution_modes=modes,
         sl_tp_presets=presets,
+        universe=universe,
         angel_client=angel_client,
         isolated_ledgers=True,
+        strike_offset=args.strike_offset,
     )
 
 
@@ -173,7 +176,7 @@ def main():
             expiry_weekday=int(config["nifty"]["expiry_weekday"]),
         )
         universe.load_scrip_master(download=True)
-        engines = build_engines_from_args(args, config, angel_client=client)
+        engines = build_engines_from_args(args, config, angel_client=client, universe=universe)
 
         feed_holder = {"feed": None}
 
@@ -197,6 +200,8 @@ def main():
         def on_fno_tick(symbol: str, ltp: float, raw: dict):
             for eng in engines.values():
                 eng.quote_provider.update_quote(symbol, ltp)
+                if eng.last_spot > 0:
+                    eng.on_tick(eng.last_spot)
 
         dispatcher_url = os.getenv("WEBHOOK_DISPATCH_URL", "").strip()
         dispatcher = (

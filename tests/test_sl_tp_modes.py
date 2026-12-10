@@ -117,3 +117,16 @@ def test_hedged_sell_tp_is_reachable_below_max_credit():
     hit, reason, levels = SLTPEvaluator.evaluate(pos, current_pnl_inr=2_500.0)
     assert levels["tp_inr"] <= 3_600.0
     assert hit and "TP_HIT" in reason
+
+
+def test_hedged_buy_tp_is_reachable_below_max_spread_profit():
+    # High-debit spread: margin=10,000, max_profit = 5,000, FIXED_20X tp_pct=0.80 (8,000 > 5,000!)
+    pos = _dummy_position(
+        "FIXED_20X",
+        mode=ExecutionMode.HEDGED_OPTION_BUY,
+        margin=10_000.0,
+        max_profit=5_000.0,
+    )
+    hit, reason, levels = SLTPEvaluator.evaluate(pos, current_pnl_inr=4_800.0)
+    assert levels["tp_inr"] <= 4_750.0
+    assert hit and "TP_HIT" in reason

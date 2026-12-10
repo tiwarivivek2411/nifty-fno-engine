@@ -86,3 +86,13 @@ def test_scrip_master_loading_and_strike_resolution():
     otm4 = universe.resolve_option_contract(24010.0, "CE", strike_offset="OTM4", ref_date=datetime(2025, 3, 20))
     assert otm4.symbol == "NIFTY27MAR2524200CE"
     assert otm4.strike == 24200.0
+
+    # Passing 4-digit expiry string against scrip master or synthetic fallback still yields valid 2-digit symbol
+    matched = universe.resolve_option_contract(24010.0, "CE", strike_offset="ATM", expiry="27MAR25")
+    assert matched.token == "111"
+
+    syn_universe = NiftyUniverse(lot_size=75, strike_step=50)
+    syn = syn_universe.resolve_option_contract(24010.0, "PE", strike_offset="OTM2", expiry="27MAR2025")
+    assert syn.symbol == "NIFTY27MAR2523900PE"
+    assert syn.expiry == "27MAR2025"
+    assert is_valid_nifty_fno_symbol(syn.symbol, exchange="NFO")

@@ -1,3 +1,5 @@
+from datetime import datetime, timedelta
+import json
 from unittest.mock import MagicMock
 import pyotp
 import pytest
@@ -81,3 +83,34 @@ def test_invalid_totp_and_non_nifty_ltp_rejected(tmp_path):
 
     with pytest.raises(ValueError):
         client.get_ltp("NFO", "BANKNIFTY27MAR2550000CE", "99999")
+
+
+def test_explicit_totp_overrides_cached_tokens_and_stale_tokens_rejected(tmp_path):
+    mock_smart = MagicMock()
+    mock_smart.generateSession.return_value = {
+        "status": True,
+        "data": {"jwtToken": "fresh_jwt", "refreshToken": "r2", "feedToken": "f2"},
+    }
+    tokens_file = str(tmp_path / "tokens.json")
+    # Write a cached token from yesterday
+    yesterday = (datetime.now() - timedelta(days=1)).isoformat()
+    with open(tokens_file, "w") as f:
+        json.dump({"jwtToken": "stale_jwt", "feedToken": "f1", "savedAt": yesterday}, f)
+
+    client = AngelFNOClient(
+        api_key="k",
+        client_code="c",
+        password="p",
+        tokens_path=tokens_file,
+        smart_api_factory=lambda _: mock_smart,
+    )
+    # Yesterday's token must be rejected even with use_cached_tokens=True
+    assert not client.load_tokens()
+
+    # Write a fresh today token, then pass explicit totp_code -> must still call generateSession!
+    with open(tokens_file, "w") as f:
+        json.dump({"jwtToken": "today_jwt", "feedToken": "f1", "savedAt": datetime.now().isoformat()}, f)
+
+    assert client.login_with_totp(totp_code="112233", use_cached_tokens=True)
+    mock_smart.generateSession.assert_called_once_with("c", "p", "112233")
+    assert client.auth_token == "fresh_jwt"

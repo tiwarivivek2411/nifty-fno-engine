@@ -153,7 +153,7 @@ class AngelNiftyWebSocketFeed:
         self.fno_tokens.extend(new_tokens)
         if self.ws and self.is_running:
             self.ws.subscribe(
-                "nifty_fno_dyn",
+                "niftydyn01",
                 SmartWebSocketV2.LTP_MODE,
                 [{"exchangeType": SmartWebSocketV2.NSE_FO, "tokens": new_tokens}],
             )
@@ -162,7 +162,7 @@ class AngelNiftyWebSocketFeed:
         token_list = [{"exchangeType": SmartWebSocketV2.NSE_CM, "tokens": [NIFTY_SPOT_TOKEN]}]
         if self.fno_tokens:
             token_list.append({"exchangeType": SmartWebSocketV2.NSE_FO, "tokens": self.fno_tokens})
-        self.ws.subscribe("nifty_fno_stream", SmartWebSocketV2.LTP_MODE, token_list)
+        self.ws.subscribe("niftyfno01", SmartWebSocketV2.LTP_MODE, token_list)
 
     def _on_data(self, wsapp, data: dict) -> None:
         token = str(data.get("token", "")).strip()

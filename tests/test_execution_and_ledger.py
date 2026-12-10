@@ -4,6 +4,7 @@ from datetime import datetime, timedelta
 from src.algorithms.base import BaseAlgorithm
 from src.engine import PaperTradingEngine
 from src.models import ExecutionMode
+from src.nifty_universe import is_valid_nifty_fno_symbol
 from src.paper_ledger import PaperTradeLedger
 
 
@@ -88,6 +89,17 @@ def test_hedged_sell_executes_buy_leg_before_sell_leg_and_confirms_pnl_file(tmp_
     assert state["realized_pnl"] > 0
     assert state["account_value"] == round(1_000_000.0 + state["realized_pnl"], 2)
 
+    # Both legs must have valid NIFTY NFO symbols (2-digit year)
+    for leg in pos.legs:
+        assert is_valid_nifty_fno_symbol(leg.contract.symbol, exchange="NFO")
+
+    # CSV exit rows must NOT double-count net_pnl across legs
+    total_csv_gross = round(sum(float(r["gross_pnl"]) for r in exit_rows), 2)
+    total_csv_charges = round(sum(float(r["charges"]) for r in exit_rows), 2)
+    total_csv_net = round(sum(float(r["net_pnl"]) for r in exit_rows), 2)
+    assert round(total_csv_gross - total_csv_charges, 2) == total_csv_net
+    assert total_csv_net == state["realized_pnl"]
+
 
 def test_plain_option_buy_respects_5_percent_cap_and_sl_tp(tmp_path):
     cfg = _load_cfg()
@@ -153,4 +165,37 @@ def test_hedged_option_buy_and_expiry_auto_squareoff(tmp_path):
     # Thursday 15:20 -> triggers AUTO_SQUARE_OFF_EXPIRY
     eng.on_tick(23980.0, timestamp="2025-03-27 15:20:00")
     assert len(eng.open_positions) == 0
+    assert eng.closed_positions[0].exit_reason == "AUTO_SQUARE_OFF_EXPIRY"
+
+
+def test_expiry_cutoff_blocks_new_entry_after_squareoff_time(tmp_path):
+    cfg = _load_cfg()
+    ledger = PaperTradeLedger(
+        starting_balance=1_000_000.0,
+        csv_path=str(tmp_path / "exp.csv"),
+        jsonl_path=str(tmp_path / "exp.jsonl"),
+        state_path=str(tmp_path / "exp_state.json"),
+    )
+    algo = SequenceAlgo(["BULLISH", "BEARISH"])
+    eng = PaperTradingEngine(
+        algorithm=algo,
+        execution_mode=ExecutionMode.PLAIN_OPTION_BUY,
+        sl_tp_preset="FIXED_15X",
+        config=cfg,
+        ledger=ledger,
+        auto_square_off=True,
+    )
+    # Thursday 15:10 -> allowed to open
+    r1 = eng.on_candle(
+        {"timestamp": "2025-03-27 15:10:00", "open": 24000, "high": 24010, "low": 23990, "close": 24000, "volume": 500}
+    )
+    assert r1["opened"] is not None
+    assert len(eng.open_positions) == 1
+
+    # Thursday 15:20 -> must square off existing AND block opening BEARISH trade at 15:20
+    r2 = eng.on_candle(
+        {"timestamp": "2025-03-27 15:20:00", "open": 24000, "high": 24005, "low": 23995, "close": 24000, "volume": 500}
+    )
+    assert len(eng.open_positions) == 0
+    assert r2["opened"] is None
     assert eng.closed_positions[0].exit_reason == "AUTO_SQUARE_OFF_EXPIRY"

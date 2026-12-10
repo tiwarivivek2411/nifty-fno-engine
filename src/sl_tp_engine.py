@@ -102,6 +102,11 @@ class SLTPEvaluator:
         tp_inr = abs(st.tp_pct) * reward_basis if st.tp_pct > 0 else float("inf")
         if position.execution_mode == ExecutionMode.HEDGED_OPTION_SELL and position.max_profit_estimate > 0:
             tp_inr = min(tp_inr, 0.90 * position.max_profit_estimate)
+        elif (
+            position.execution_mode == ExecutionMode.HEDGED_OPTION_BUY
+            and 0 < position.max_profit_estimate < float("inf")
+        ):
+            tp_inr = min(tp_inr, 0.95 * position.max_profit_estimate)
 
         # Update dynamic SL modes
         if st.mode == SLTPMode.TRAILING_SL:

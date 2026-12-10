@@ -92,3 +92,58 @@ def test_webhook_server_nifty_only_auth_and_paper_trade_flow(tmp_path):
 
     r_trades = client.get("/paper-trades")
     assert len(r_trades.get_json()["main"]) == 2  # ENTRY + EXIT
+
+
+def test_webhook_accepts_hedge_leg_ticks_and_spot_aliases_and_concurrency(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    cfg = _load_cfg()
+    ledger = PaperTradeLedger(
+        starting_balance=1_000_000.0,
+        csv_path=str(tmp_path / "wh_hedge.csv"),
+        jsonl_path=str(tmp_path / "wh_hedge.jsonl"),
+        state_path=str(tmp_path / "wh_hedge_state.json"),
+    )
+    eng = StrategyFactory.build_engine(
+        algo_name="supertrend",
+        execution_mode="HEDGED_OPTION_SELL",
+        sl_tp_preset="FIXED_15X",
+        config=cfg,
+        ledger=ledger,
+        auto_square_off=False,
+    )
+    app = create_webhook_app(engines={"hs": eng}, interval="FIVE_MINUTE")
+    client = app.test_client()
+
+    # Open HEDGED_OPTION_SELL via spot alias NSE:NIFTY tick + signal
+    r_spot = client.post("/webhook/tick", json={"symbol": "NSE:NIFTY", "ltp": 24000.0, "timestamp": "2025-03-24 10:00:00"})
+    assert r_spot.status_code == 200
+    assert r_spot.get_json()["engines"]["hs"]["spot"] == 24000.0
+
+    r_sig = client.post(
+        "/webhook/signal",
+        json={"symbol": "NIFTY", "bias": "BULLISH", "spot_price": 24000.0, "timestamp": "2025-03-24 10:05:00"},
+    )
+    assert r_sig.status_code == 200
+    assert len(eng.open_positions) == 1
+    legs = eng.open_positions[0].legs
+    hedge_sym = legs[0].contract.symbol
+    main_sym = legs[1].contract.symbol
+
+    # Both HEDGE leg and MAIN leg symbols must be valid & accepted by /webhook/tick!
+    r_hedge = client.post("/webhook/tick", json={"symbol": hedge_sym, "exchange": "NFO", "ltp": 50.0})
+    assert r_hedge.status_code == 200
+    r_main = client.post("/webhook/tick", json={"symbol": main_sym, "exchange": "NFO", "ltp": 110.0})
+    assert r_main.status_code == 200
+
+    # Concurrent ticks should not raise or corrupt ledger
+    def send_tick(i):
+        c = app.test_client()
+        return c.post(
+            "/webhook/tick",
+            json={"symbol": "NIFTY", "ltp": 24000.0 + i, "timestamp": "2025-03-24 10:06:00"},
+        ).status_code
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        statuses = list(pool.map(send_tick, range(12)))
+    assert all(s == 200 for s in statuses)

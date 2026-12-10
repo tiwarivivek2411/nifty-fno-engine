@@ -1,11 +1,12 @@
 from datetime import datetime
+import threading
 from typing import Dict, Optional
 
 from flask import Flask, jsonify, request
 
 from .data_feed import NiftyTickToCandleAggregator
 from .engine import PaperTradingEngine
-from .nifty_universe import NIFTY_SPOT_TOKEN, validate_nifty_payload
+from .nifty_universe import NIFTY_SPOT_TOKEN, is_valid_nifty_spot, validate_nifty_payload
 
 
 def create_webhook_app(
@@ -27,6 +28,7 @@ def create_webhook_app(
 
     aggregator = NiftyTickToCandleAggregator(interval=interval, on_candle=_on_aggregated_candle)
     app.config["AGGREGATOR"] = aggregator
+    agg_lock = threading.Lock()
 
     def _is_authorized() -> bool:
         if not webhook_secret:
@@ -56,9 +58,13 @@ def create_webhook_app(
         if not ok:
             return jsonify({"error": reason}), 400
 
-        symbol = str(payload.get("symbol", "NIFTY")).upper()
-        token = str(payload.get("token", "")).strip()
-        ltp = payload.get("ltp") or payload.get("last_traded_price") or payload.get("price")
+        symbol = str(payload.get("symbol", payload.get("tradingsymbol", "NIFTY"))).upper()
+        token = str(payload.get("token", payload.get("symboltoken", ""))).strip()
+        ltp = None
+        for key in ("ltp", "last_traded_price", "price"):
+            if key in payload and payload[key] is not None:
+                ltp = payload[key]
+                break
         if ltp is None:
             return jsonify({"error": "Missing ltp/price"}), 400
         ltp = float(ltp)
@@ -66,13 +72,15 @@ def create_webhook_app(
             return jsonify({"error": "Price must be positive"}), 400
 
         quotes = dict(payload.get("option_quotes") or {})
+        is_spot = is_valid_nifty_spot(symbol=symbol, token=token)
         # If tick itself is for a NIFTY NFO option contract, update option quote directly
-        if token != NIFTY_SPOT_TOKEN and symbol not in {"NIFTY", "NIFTY 50", "NIFTY50"}:
-            quotes[symbol] = ltp
+        if not is_spot:
+            if symbol:
+                quotes[symbol] = ltp
             if token:
                 quotes[token] = ltp
 
-        spot = float(payload.get("spot_price") or (ltp if token == NIFTY_SPOT_TOKEN or symbol in {"NIFTY", "NIFTY 50", "NIFTY50"} else 0.0))
+        spot = float(payload.get("spot_price") or (ltp if is_spot else 0.0))
         ts = payload.get("timestamp")
 
         results = {}
@@ -88,12 +96,10 @@ def create_webhook_app(
         if spot > 0:
             vol = float(payload.get("volume", 0.0) or 0.0)
             dt = None
-            if ts:
-                try:
-                    dt = datetime.fromisoformat(str(ts).replace("Z", "+00:00")).replace(tzinfo=None)
-                except ValueError:
-                    dt = None
-            completed_candle = aggregator.process_tick(spot, volume=vol, ts=dt)
+            if ts and engines:
+                dt = next(iter(engines.values()))._parse_dt(ts)
+            with agg_lock:
+                completed_candle = aggregator.process_tick(spot, volume=vol, ts=dt)
 
         return jsonify(
             {
@@ -171,36 +177,16 @@ def create_webhook_app(
         quotes = payload.get("option_quotes") or {}
         expiry = payload.get("expiry")
 
-        results = {}
-        for name, eng in engines.items():
-            dt = eng._parse_dt(ts)
-            eng._update_quotes(quotes)
-            eng.last_spot = spot
-            eng.last_timestamp = dt.strftime("%Y-%m-%d %H:%M:%S")
-            eng._refresh_open_positions(spot, dt)
-
-            if bias in {"EXIT", "FLAT"}:
-                closed = eng.square_off_all(reason="WEBHOOK_EXIT", timestamp=eng.last_timestamp)
-                results[name] = {"action": "SQUARED_OFF", "closed": [p.position_id for p in closed]}
-            else:
-                for pos in list(eng.open_positions):
-                    if pos.bias != bias:
-                        eng._close_position(pos, eng.last_timestamp, f"WEBHOOK_REVERSE_TO_{bias}")
-                opened = None
-                if not any(p.bias == bias for p in eng.open_positions):
-                    opened = eng._open_position(
-                        bias=bias,
-                        spot_price=spot,
-                        ts_str=eng.last_timestamp,
-                        current_dt=dt,
-                        expiry=expiry,
-                    )
-                eng._sync_state()
-                results[name] = {
-                    "action": bias,
-                    "opened": opened.position_id if opened else None,
-                    "account_value": eng.account_value,
-                }
+        results = {
+            name: eng.apply_external_signal(
+                bias=bias,
+                spot_price=spot,
+                timestamp=ts,
+                quotes=quotes,
+                expiry=expiry,
+            )
+            for name, eng in engines.items()
+        }
 
         return jsonify({"status": "processed", "engines": results})
 

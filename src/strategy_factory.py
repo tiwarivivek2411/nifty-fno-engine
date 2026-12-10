@@ -69,6 +69,8 @@ class StrategyFactory:
         angel_client=None,
         isolated_ledgers: bool = True,
         ledger_root: str = "data/paper_trades/matrix",
+        reset_ledgers: bool = False,
+        strike_offset: str = "ATM",
     ) -> Dict[str, PaperTradingEngine]:
         algos = algo_names or list(ALGO_REGISTRY.keys())
         modes = execution_modes or [m.value for m in ExecutionMode]
@@ -98,6 +100,7 @@ class StrategyFactory:
                             csv_path=f"{ledger_root}/{key}.csv",
                             jsonl_path=f"{ledger_root}/{key}.jsonl",
                             state_path=f"{ledger_root}/{key}_state.json",
+                            reset_on_init=reset_ledgers,
                         )
                     engines[key] = StrategyFactory.build_engine(
                         algo_name=a,
@@ -108,5 +111,6 @@ class StrategyFactory:
                         quote_provider=shared_qp,
                         ledger=ledger,
                         angel_client=angel_client,
+                        strike_offset=strike_offset,
                     )
         return engines

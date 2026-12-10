@@ -134,6 +134,31 @@ class NiftyUniverse:
     def format_angel_expiry(self, dt: datetime) -> str:
         return dt.strftime("%d%b%y").upper()
 
+    @staticmethod
+    def parse_expiry_date(expiry_str: Optional[str]) -> Optional[datetime]:
+        if not expiry_str:
+            return None
+        s = str(expiry_str).strip().upper()
+        for fmt in ("%d%b%Y", "%d%b%y", "%Y-%m-%d"):
+            try:
+                return datetime.strptime(s, fmt)
+            except ValueError:
+                continue
+        return None
+
+    def _normalize_expiry(
+        self, expiry: Optional[str] = None, ref_date: Optional[datetime] = None
+    ) -> Tuple[str, str]:
+        """Returns (symbol_expiry_DDMMMYY, full_expiry_DDMMMYYYY)."""
+        if expiry:
+            parsed = self.parse_expiry_date(expiry)
+            if parsed is not None:
+                return parsed.strftime("%d%b%y").upper(), parsed.strftime("%d%b%Y").upper()
+            up = str(expiry).strip().upper()
+            return up, up
+        exp_dt = self.get_nearest_expiry_date(ref_date)
+        return exp_dt.strftime("%d%b%y").upper(), exp_dt.strftime("%d%b%Y").upper()
+
     def load_from_records(self, records: List[dict]) -> int:
         """Filters an Angel ScripMaster record list down to ONLY NIFTY NFO contracts."""
         loaded = 0
@@ -205,18 +230,25 @@ class NiftyUniverse:
             return self.load_from_records(data)
 
         if download:
-            resp = requests.get(ANGEL_SCRIP_MASTER_URL, timeout=30)
-            resp.raise_for_status()
-            all_records = resp.json()
-            nifty_only = [
-                r for r in all_records
-                if str(r.get("exch_seg", "")).upper() == "NFO"
-                and str(r.get("name", "")).upper() == "NIFTY"
-            ]
-            os.makedirs(os.path.dirname(self.scrip_cache_path) or ".", exist_ok=True)
-            with open(self.scrip_cache_path, "w") as f:
-                json.dump(nifty_only, f)
-            return self.load_from_records(nifty_only)
+            try:
+                resp = requests.get(ANGEL_SCRIP_MASTER_URL, timeout=30)
+                resp.raise_for_status()
+                all_records = resp.json()
+                nifty_only = [
+                    r for r in all_records
+                    if str(r.get("exch_seg", "")).upper() == "NFO"
+                    and str(r.get("name", "")).upper() == "NIFTY"
+                ]
+                os.makedirs(os.path.dirname(self.scrip_cache_path) or ".", exist_ok=True)
+                with open(self.scrip_cache_path, "w") as f:
+                    json.dump(nifty_only, f)
+                return self.load_from_records(nifty_only)
+            except Exception:
+                if os.path.exists(self.scrip_cache_path):
+                    with open(self.scrip_cache_path, "r") as f:
+                        data = json.load(f)
+                    return self.load_from_records(data)
+                raise
         return 0
 
     def resolve_option_contract(
@@ -237,32 +269,39 @@ class NiftyUniverse:
 
         # Try loaded Angel ScripMaster first
         if self.contracts:
-            target_expiries = [expiry.upper()] if expiry else self._active_expiries(ref_date)
+            if expiry:
+                sym_exp, full_exp = self._normalize_expiry(expiry, ref_date)
+                target_expiries = list(dict.fromkeys([expiry.upper(), full_exp, sym_exp]))
+            else:
+                target_expiries = self._active_expiries(ref_date)
+
             for exp in target_expiries:
+                exp_dt_target = self.parse_expiry_date(exp)
                 for c in self.contracts.values():
-                    if (
-                        c.option_type == opt_type
-                        and abs(c.strike - strike) < 0.01
-                        and c.expiry == exp
-                    ):
+                    if c.option_type != opt_type or abs(c.strike - strike) >= 0.01:
+                        continue
+                    if c.expiry == exp:
                         return c
+                    if exp_dt_target is not None:
+                        c_dt = self.parse_expiry_date(c.expiry)
+                        if c_dt is not None and c_dt.date() == exp_dt_target.date():
+                            return c
             # Fallback match any nearest expiry with matching strike & type
             for c in self.contracts.values():
                 if c.option_type == opt_type and abs(c.strike - strike) < 0.01:
                     return c
 
         # Deterministic synthetic contract for paper/backtest without scrip master
-        exp_dt = self.get_nearest_expiry_date(ref_date)
-        exp_code = expiry.upper() if expiry else self.format_angel_expiry(exp_dt)
+        sym_exp, full_exp = self._normalize_expiry(expiry, ref_date)
         strike_int = int(round(strike))
-        sym = f"NIFTY{exp_code}{strike_int}{opt_type}"
-        syn_token = f"SYN_{exp_code}_{strike_int}_{opt_type}"
+        sym = f"NIFTY{sym_exp}{strike_int}{opt_type}"
+        syn_token = f"SYN_{sym_exp}_{strike_int}_{opt_type}"
         return OptionContract(
             symbol=sym,
             token=syn_token,
             strike=float(strike_int),
             option_type=opt_type,
-            expiry=exp_dt.strftime("%d%b%Y").upper(),
+            expiry=full_exp,
             lot_size=self.lot_size,
             exchange="NFO",
             underlying="NIFTY",

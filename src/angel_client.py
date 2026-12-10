@@ -76,7 +76,8 @@ class AngelFNOClient:
         """
         Authenticates with Angel SmartAPI using Client Code, Password/MPIN, and TOTP.
         """
-        if use_cached_tokens and self.load_tokens():
+        explicit_totp = totp_code is not None and str(totp_code).strip() != ""
+        if use_cached_tokens and not explicit_totp and self.load_tokens():
             return True
 
         if not all([self.api_key, self.client_code, self.password]):
@@ -127,6 +128,13 @@ class AngelFNOClient:
             jwt = data.get("jwtToken")
             if not jwt:
                 return False
+            saved_at = data.get("savedAt")
+            if saved_at:
+                try:
+                    if datetime.fromisoformat(str(saved_at)).date() != datetime.now().date():
+                        return False
+                except ValueError:
+                    pass
             self.session_data = data
             self.auth_token = jwt
             self.refresh_token = data.get("refreshToken")

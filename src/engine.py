@@ -1,3 +1,4 @@
+import threading
 import uuid
 from datetime import datetime
 from typing import Dict, List, Optional
@@ -82,6 +83,7 @@ class PaperTradingEngine:
         self.last_spot: float = 0.0
         self.last_timestamp: str = ""
         self.rejected_trades: List[dict] = []
+        self._lock = threading.RLock()
 
         self._sync_state()
 
@@ -128,10 +130,28 @@ class PaperTradingEngine:
             except (TypeError, ValueError):
                 continue
 
+    def _is_expiry_cutoff(self, current_dt: datetime) -> bool:
+        if not self.auto_square_off:
+            return False
+        sq_time = self.config.get("nifty", {}).get("auto_square_off_time", "15:15")
+        hh, mm = [int(x) for x in sq_time.split(":")]
+        curr_mins = current_dt.hour * 60 + current_dt.minute
+        cutoff_mins = hh * 60 + mm
+        exp_weekday = int(self.config.get("nifty", {}).get("expiry_weekday", 3))
+        return current_dt.weekday() == exp_weekday and curr_mins >= cutoff_mins
+
+    def _position_expired(self, pos: Position, current_dt: datetime) -> bool:
+        for leg in pos.legs:
+            exp_dt = NiftyUniverse.parse_expiry_date(leg.contract.expiry)
+            if exp_dt is not None and exp_dt.date() < current_dt.date():
+                return True
+        return False
+
     def _refresh_open_positions(self, spot_price: float, current_dt: datetime) -> List[Position]:
         """Updates MTM prices and evaluates SL/TP & expiry auto square-off."""
         closed_now: List[Position] = []
         ts_str = current_dt.strftime("%Y-%m-%d %H:%M:%S")
+        is_cutoff = self._is_expiry_cutoff(current_dt)
 
         for pos in list(self.open_positions):
             pos.current_spot = spot_price
@@ -148,17 +168,10 @@ class PaperTradingEngine:
                 closed_now.append(pos)
                 continue
 
-            # 2. Check Auto Square-off (15:15 on expiry day or intraday cutoff if enabled)
-            if self.auto_square_off:
-                sq_time = self.config.get("nifty", {}).get("auto_square_off_time", "15:15")
-                hh, mm = [int(x) for x in sq_time.split(":")]
-                curr_mins = current_dt.hour * 60 + current_dt.minute
-                cutoff_mins = hh * 60 + mm
-                if curr_mins >= cutoff_mins:
-                    exp_weekday = int(self.config.get("nifty", {}).get("expiry_weekday", 3))
-                    if current_dt.weekday() == exp_weekday:
-                        self._close_position(pos, ts_str, "AUTO_SQUARE_OFF_EXPIRY")
-                        closed_now.append(pos)
+            # 2. Check Auto Square-off (15:15 on expiry day or already-expired contract)
+            if self.auto_square_off and (is_cutoff or self._position_expired(pos, current_dt)):
+                self._close_position(pos, ts_str, "AUTO_SQUARE_OFF_EXPIRY")
+                closed_now.append(pos)
 
         return closed_now
 
@@ -172,19 +185,20 @@ class PaperTradingEngine:
         Processes a live NIFTY tick (e.g. from Angel WebSocket or /webhook/tick).
         Continuously monitors SL/TP on open positions.
         """
-        self.last_spot = float(spot_price)
-        dt = self._parse_dt(timestamp)
-        self.last_timestamp = dt.strftime("%Y-%m-%d %H:%M:%S")
-        self._update_quotes(quotes)
-        closed = self._refresh_open_positions(self.last_spot, dt)
-        self._sync_state()
-        return {
-            "spot": self.last_spot,
-            "closed_positions": [p.position_id for p in closed],
-            "open_positions": len(self.open_positions),
-            "unrealized_pnl": self.unrealized_pnl,
-            "realized_pnl": self.realized_pnl,
-        }
+        with self._lock:
+            self.last_spot = float(spot_price)
+            dt = self._parse_dt(timestamp)
+            self.last_timestamp = dt.strftime("%Y-%m-%d %H:%M:%S")
+            self._update_quotes(quotes)
+            closed = self._refresh_open_positions(self.last_spot, dt)
+            self._sync_state()
+            return {
+                "spot": self.last_spot,
+                "closed_positions": [p.position_id for p in closed],
+                "open_positions": len(self.open_positions),
+                "unrealized_pnl": self.unrealized_pnl,
+                "realized_pnl": self.realized_pnl,
+            }
 
     def on_candle(
         self,
@@ -196,51 +210,103 @@ class PaperTradingEngine:
         Processes a NIFTY OHLC candle, refreshes SL/TP on open positions,
         runs the algorithm to generate BULLISH/BEARISH/HOLD, and executes paper trades.
         """
-        spot_price = float(candle["close"])
-        self.last_spot = spot_price
-        dt = self._parse_dt(candle.get("timestamp"))
-        ts_str = dt.strftime("%Y-%m-%d %H:%M:%S")
-        self.last_timestamp = ts_str
+        with self._lock:
+            spot_price = float(candle["close"])
+            self.last_spot = spot_price
+            dt = self._parse_dt(candle.get("timestamp"))
+            ts_str = dt.strftime("%Y-%m-%d %H:%M:%S")
+            self.last_timestamp = ts_str
 
-        self._update_quotes(quotes)
-        closed_on_sltp = self._refresh_open_positions(spot_price, dt)
+            self._update_quotes(quotes)
+            closed_on_sltp = self._refresh_open_positions(spot_price, dt)
 
-        self.algorithm.on_data(candle)
-        bias = self.algorithm.generate_bias()
+            self.algorithm.on_data(candle)
+            bias = self.algorithm.generate_bias()
 
-        opened_pos: Optional[Position] = None
-        closed_on_reverse: List[Position] = []
+            opened_pos: Optional[Position] = None
+            closed_on_reverse: List[Position] = []
 
-        if bias in ("BULLISH", "BEARISH"):
-            # Close opposite-bias positions first
+            if bias in ("BULLISH", "BEARISH"):
+                # Close opposite-bias positions first
+                for pos in list(self.open_positions):
+                    if pos.bias != bias:
+                        self._close_position(pos, ts_str, f"SIGNAL_REVERSE_TO_{bias}")
+                        closed_on_reverse.append(pos)
+
+                same_bias_open = any(p.bias == bias for p in self.open_positions)
+                can_open = (
+                    not same_bias_open
+                    and len(self.open_positions) < self.risk_manager.max_open_positions
+                    and not self._is_expiry_cutoff(dt)
+                )
+                if can_open:
+                    opened_pos = self._open_position(
+                        bias=bias,
+                        spot_price=spot_price,
+                        ts_str=ts_str,
+                        current_dt=dt,
+                        expiry=expiry,
+                    )
+
+            self._sync_state()
+            return {
+                "timestamp": ts_str,
+                "spot": spot_price,
+                "algo": self.algorithm.name,
+                "bias": bias,
+                "opened": opened_pos.position_id if opened_pos else None,
+                "closed_sl_tp": [p.position_id for p in closed_on_sltp],
+                "closed_reverse": [p.position_id for p in closed_on_reverse],
+                "account_value": self.account_value,
+                "realized_pnl": self.realized_pnl,
+                "unrealized_pnl": self.unrealized_pnl,
+            }
+
+    def apply_external_signal(
+        self,
+        bias: str,
+        spot_price: float,
+        timestamp: Optional[str] = None,
+        quotes: Optional[Dict[str, float]] = None,
+        expiry: Optional[str] = None,
+    ) -> dict:
+        """Thread-safe handler for external directional/exit signals (e.g. /webhook/signal)."""
+        with self._lock:
+            dt = self._parse_dt(timestamp)
+            ts_str = dt.strftime("%Y-%m-%d %H:%M:%S")
+            self._update_quotes(quotes)
+            self.last_spot = float(spot_price)
+            self.last_timestamp = ts_str
+            self._refresh_open_positions(self.last_spot, dt)
+
+            if bias in {"EXIT", "FLAT"}:
+                closed = self.square_off_all(reason="WEBHOOK_EXIT", timestamp=ts_str)
+                return {"action": "SQUARED_OFF", "closed": [p.position_id for p in closed]}
+
             for pos in list(self.open_positions):
                 if pos.bias != bias:
-                    self._close_position(pos, ts_str, f"SIGNAL_REVERSE_TO_{bias}")
-                    closed_on_reverse.append(pos)
+                    self._close_position(pos, ts_str, f"WEBHOOK_REVERSE_TO_{bias}")
 
-            same_bias_open = any(p.bias == bias for p in self.open_positions)
-            if not same_bias_open and len(self.open_positions) < self.risk_manager.max_open_positions:
-                opened_pos = self._open_position(
+            opened = None
+            can_open = (
+                not any(p.bias == bias for p in self.open_positions)
+                and len(self.open_positions) < self.risk_manager.max_open_positions
+                and not self._is_expiry_cutoff(dt)
+            )
+            if can_open:
+                opened = self._open_position(
                     bias=bias,
-                    spot_price=spot_price,
+                    spot_price=self.last_spot,
                     ts_str=ts_str,
                     current_dt=dt,
                     expiry=expiry,
                 )
-
-        self._sync_state()
-        return {
-            "timestamp": ts_str,
-            "spot": spot_price,
-            "algo": self.algorithm.name,
-            "bias": bias,
-            "opened": opened_pos.position_id if opened_pos else None,
-            "closed_sl_tp": [p.position_id for p in closed_on_sltp],
-            "closed_reverse": [p.position_id for p in closed_on_reverse],
-            "account_value": self.account_value,
-            "realized_pnl": self.realized_pnl,
-            "unrealized_pnl": self.unrealized_pnl,
-        }
+            self._sync_state()
+            return {
+                "action": bias,
+                "opened": opened.position_id if opened else None,
+                "account_value": self.account_value,
+            }
 
     def _open_position(
         self,
@@ -346,58 +412,60 @@ class PaperTradingEngine:
         self.ledger.record_exit(pos, account_balance_after=self.account_value)
 
     def square_off_all(self, reason: str = "MANUAL_SQUARE_OFF", timestamp: Optional[str] = None) -> List[Position]:
-        ts_str = timestamp or self.last_timestamp or now_ist_str()
-        closed = list(self.open_positions)
-        for pos in closed:
-            self._close_position(pos, ts_str, reason)
-        self._sync_state()
-        return closed
+        with self._lock:
+            ts_str = timestamp or self.last_timestamp or now_ist_str()
+            closed = list(self.open_positions)
+            for pos in closed:
+                self._close_position(pos, ts_str, reason)
+            self._sync_state()
+            return closed
 
     def get_summary(self) -> dict:
-        wins = sum(1 for p in self.closed_positions if p.net_pnl > 0)
-        total_closed = len(self.closed_positions)
-        win_rate = round((wins / total_closed) * 100.0, 2) if total_closed > 0 else 0.0
-        return {
-            "algo": self.algorithm.name,
-            "execution_mode": self.execution_mode.value,
-            "sl_tp_preset": self.sl_tp_preset,
-            "starting_balance": self.starting_balance,
-            "account_value": self.account_value,
-            "available_margin": self.available_margin,
-            "margin_locked": self.margin_locked,
-            "realized_pnl": self.realized_pnl,
-            "unrealized_pnl": self.unrealized_pnl,
-            "total_charges": self.total_charges,
-            "return_pct": round((self.realized_pnl / self.starting_balance) * 100.0, 2),
-            "open_positions_count": len(self.open_positions),
-            "closed_trades_count": total_closed,
-            "win_rate_pct": win_rate,
-            "last_spot": self.last_spot,
-            "last_timestamp": self.last_timestamp,
-            "open_positions": [
-                {
-                    "position_id": p.position_id,
-                    "bias": p.bias,
-                    "entry_time": p.entry_time,
-                    "margin_used": p.margin_used,
-                    "margin_saved": p.margin_saved,
-                    "unrealized_pnl": p.unrealized_pnl,
-                    "legs": [
-                        {
-                            "seq": l.execution_seq,
-                            "role": l.leg_role,
-                            "side": l.side,
-                            "symbol": l.contract.symbol,
-                            "qty": l.qty,
-                            "entry_price": l.entry_price,
-                            "current_price": l.current_price,
-                        }
-                        for l in p.legs
-                    ],
-                }
-                for p in self.open_positions
-            ],
-        }
+        with self._lock:
+            wins = sum(1 for p in self.closed_positions if p.net_pnl > 0)
+            total_closed = len(self.closed_positions)
+            win_rate = round((wins / total_closed) * 100.0, 2) if total_closed > 0 else 0.0
+            return {
+                "algo": self.algorithm.name,
+                "execution_mode": self.execution_mode.value,
+                "sl_tp_preset": self.sl_tp_preset,
+                "starting_balance": self.starting_balance,
+                "account_value": self.account_value,
+                "available_margin": self.available_margin,
+                "margin_locked": self.margin_locked,
+                "realized_pnl": self.realized_pnl,
+                "unrealized_pnl": self.unrealized_pnl,
+                "total_charges": self.total_charges,
+                "return_pct": round((self.realized_pnl / self.starting_balance) * 100.0, 2),
+                "open_positions_count": len(self.open_positions),
+                "closed_trades_count": total_closed,
+                "win_rate_pct": win_rate,
+                "last_spot": self.last_spot,
+                "last_timestamp": self.last_timestamp,
+                "open_positions": [
+                    {
+                        "position_id": p.position_id,
+                        "bias": p.bias,
+                        "entry_time": p.entry_time,
+                        "margin_used": p.margin_used,
+                        "margin_saved": p.margin_saved,
+                        "unrealized_pnl": p.unrealized_pnl,
+                        "legs": [
+                            {
+                                "seq": l.execution_seq,
+                                "role": l.leg_role,
+                                "side": l.side,
+                                "symbol": l.contract.symbol,
+                                "qty": l.qty,
+                                "entry_price": l.entry_price,
+                                "current_price": l.current_price,
+                            }
+                            for l in p.legs
+                        ],
+                    }
+                    for p in self.open_positions
+                ],
+            }
 
     def _sync_state(self) -> None:
         self.ledger.write_portfolio_state(self.get_summary())
