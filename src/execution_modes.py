@@ -361,6 +361,7 @@ class ExecutionPlanBuilder:
                     "qty": int(qty),
                     "price": 0,
                     "productType": "CARRYFORWARD",
+                    "orderType": "MARKET",
                     "token": str(contract.token),
                     "tradeType": side,
                 }
