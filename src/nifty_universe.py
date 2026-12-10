@@ -1,0 +1,283 @@
+import json
+import os
+import re
+from datetime import datetime, timedelta
+from typing import Dict, List, Optional, Tuple
+import requests
+
+from .models import OptionContract
+
+NIFTY_SPOT_TOKEN = "99926000"
+ANGEL_SCRIP_MASTER_URL = (
+    "https://margincalculator.angelbroking.com/OpenAPI_File/files/OpenAPIScripMaster.json"
+)
+_NIFTY_OPTION_SYMBOL_RE = re.compile(r"^NIFTY(\d{2}[A-Z]{3}\d{2})(\d+)(CE|PE)$")
+_NIFTY_FUT_SYMBOL_RE = re.compile(r"^NIFTY(\d{2}[A-Z]{3}\d{2})FUT$")
+_DISALLOWED_NIFTY_VARIANTS = ("BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50", "NIFTYIT", "NIFTYMID")
+
+
+def is_valid_nifty_spot(symbol: Optional[str] = None, token: Optional[str] = None) -> bool:
+    if token is not None and str(token).strip() == NIFTY_SPOT_TOKEN:
+        return True
+    if symbol is None:
+        return False
+    norm = str(symbol).strip().upper()
+    return norm in {"NIFTY", "NIFTY 50", "NIFTY50", "NIFTY-I", "NSE:NIFTY", "NSE:NIFTY50"}
+
+
+def is_valid_nifty_fno_symbol(symbol: str, exchange: Optional[str] = None) -> bool:
+    """
+    Strictly permits ONLY NIFTY F&O symbols (e.g. NIFTY27MAR2522500CE, NIFTY27MAR25FUT)
+    or NIFTY Spot symbols. Explicitly rejects BANKNIFTY, FINNIFTY, MIDCPNIFTY, equities, etc.
+    """
+    if not symbol:
+        return False
+    sym = str(symbol).strip().upper()
+    for bad in _DISALLOWED_NIFTY_VARIANTS:
+        if bad in sym:
+            return False
+
+    if exchange is not None:
+        exch = str(exchange).strip().upper()
+        if exch in {"NSE", "NSE_CM"}:
+            return is_valid_nifty_spot(symbol=sym)
+        if exch not in {"NFO", "NSE_FO"}:
+            return False
+
+    if _NIFTY_OPTION_SYMBOL_RE.match(sym) or _NIFTY_FUT_SYMBOL_RE.match(sym):
+        return True
+    if is_valid_nifty_spot(symbol=sym) and (exchange is None or str(exchange).upper() in {"NSE", "NSE_CM"}):
+        return True
+    return False
+
+
+def validate_nifty_payload(payload: dict) -> Tuple[bool, str]:
+    """
+    Validates an incoming tick/candle/signal payload to ensure it is strictly NIFTY or NIFTY F&O.
+    """
+    symbol = str(payload.get("symbol", payload.get("tradingsymbol", ""))).strip().upper()
+    token = str(payload.get("token", payload.get("symboltoken", ""))).strip()
+    exchange = payload.get("exchange") or payload.get("exchange_type")
+    if isinstance(exchange, int):
+        exchange = {1: "NSE_CM", 2: "NSE_FO"}.get(exchange, str(exchange))
+
+    underlying = str(payload.get("underlying", "")).strip().upper()
+    if underlying and underlying != "NIFTY":
+        return False, f"Rejected non-NIFTY underlying: {underlying}"
+
+    if token == NIFTY_SPOT_TOKEN and (not symbol or is_valid_nifty_spot(symbol=symbol, token=token)):
+        return True, "OK"
+
+    if symbol and is_valid_nifty_fno_symbol(symbol, exchange=str(exchange) if exchange else None):
+        return True, "OK"
+
+    # Allow token-only NSE_FO ticks if explicitly tagged NIFTY contract token in universe
+    if not symbol and token == NIFTY_SPOT_TOKEN:
+        return True, "OK"
+
+    return False, f"Only NIFTY Spot / NIFTY F&O allowed (got symbol={symbol!r}, token={token!r}, exchange={exchange!r})"
+
+
+class NiftyUniverse:
+    """
+    Manages NIFTY Spot + NIFTY NFO (Options & Futures) contract lookup.
+    Supports Angel One OpenAPIScripMaster.json or deterministic synthetic contracts for offline/backtest.
+    """
+
+    def __init__(
+        self,
+        lot_size: int = 75,
+        strike_step: int = 50,
+        expiry_weekday: int = 3,
+        scrip_cache_path: str = "data/nifty_scrip_master.json",
+    ):
+        self.lot_size = lot_size
+        self.strike_step = strike_step
+        self.expiry_weekday = expiry_weekday  # 3 = Thursday (configurable if NSE changes day)
+        self.scrip_cache_path = scrip_cache_path
+        self.contracts: Dict[str, OptionContract] = {}  # symbol -> OptionContract
+        self.by_token: Dict[str, OptionContract] = {}
+        self.expiries: List[str] = []
+
+    def get_atm_strike(self, spot_price: float) -> float:
+        return float(round(spot_price / self.strike_step) * self.strike_step)
+
+    def get_strike_by_offset(self, spot_price: float, option_type: str, offset: str = "ATM") -> float:
+        """
+        offset examples: 'ATM', 'ITM1', 'ITM2', 'OTM1', 'OTM2', 'OTM3', 'OTM4'
+        """
+        atm = self.get_atm_strike(spot_price)
+        opt = option_type.upper()
+        off = offset.upper().strip()
+        if off == "ATM":
+            return atm
+
+        m = re.match(r"^(ITM|OTM)(\d+)$", off)
+        if not m:
+            return atm
+        kind, steps_str = m.group(1), m.group(2)
+        steps = int(steps_str)
+        delta = steps * self.strike_step
+
+        if opt == "CE":
+            return atm - delta if kind == "ITM" else atm + delta
+        elif opt == "PE":
+            return atm + delta if kind == "ITM" else atm - delta
+        return atm
+
+    def get_nearest_expiry_date(self, ref_date: Optional[datetime] = None) -> datetime:
+        dt = ref_date or datetime.now()
+        days_ahead = (self.expiry_weekday - dt.weekday()) % 7
+        expiry_dt = dt + timedelta(days=days_ahead)
+        return expiry_dt.replace(hour=15, minute=30, second=0, microsecond=0)
+
+    def format_angel_expiry(self, dt: datetime) -> str:
+        return dt.strftime("%d%b%y").upper()
+
+    def load_from_records(self, records: List[dict]) -> int:
+        """Filters an Angel ScripMaster record list down to ONLY NIFTY NFO contracts."""
+        loaded = 0
+        expiry_dates = {}
+        self.contracts.clear()
+        self.by_token.clear()
+
+        for row in records:
+            if str(row.get("exch_seg", "")).upper() != "NFO":
+                continue
+            if str(row.get("name", "")).upper() != "NIFTY":
+                continue
+            inst_type = str(row.get("instrumenttype", "")).upper()
+            if inst_type not in {"OPTIDX", "FUTIDX"}:
+                continue
+
+            symbol = str(row.get("symbol", "")).upper()
+            if not is_valid_nifty_fno_symbol(symbol, exchange="NFO"):
+                continue
+
+            raw_strike = float(row.get("strike", 0) or 0)
+            # Angel scrip master encodes strike * 100 (e.g. 2250000.000000 -> 22500)
+            strike = raw_strike / 100.0 if raw_strike > 100000 else raw_strike
+            if inst_type == "FUTIDX":
+                opt_type = "FUT"
+            elif symbol.endswith("CE"):
+                opt_type = "CE"
+            elif symbol.endswith("PE"):
+                opt_type = "PE"
+            else:
+                continue
+
+            expiry_raw = str(row.get("expiry", "")).strip().upper()
+            lot = int(float(row.get("lotsize", self.lot_size) or self.lot_size))
+            token = str(row.get("token", "")).strip()
+
+            contract = OptionContract(
+                symbol=symbol,
+                token=token,
+                strike=strike,
+                option_type=opt_type,
+                expiry=expiry_raw,
+                lot_size=lot,
+                exchange="NFO",
+                underlying="NIFTY",
+            )
+            self.contracts[symbol] = contract
+            if token:
+                self.by_token[token] = contract
+            loaded += 1
+
+            if expiry_raw:
+                for fmt in ("%d%b%Y", "%d%b%y"):
+                    try:
+                        expiry_dates[expiry_raw] = datetime.strptime(expiry_raw, fmt)
+                        break
+                    except ValueError:
+                        pass
+
+        self.expiries = [
+            k for k, _ in sorted(expiry_dates.items(), key=lambda kv: kv[1])
+        ]
+        return loaded
+
+    def load_scrip_master(self, download: bool = False) -> int:
+        if os.path.exists(self.scrip_cache_path) and not download:
+            with open(self.scrip_cache_path, "r") as f:
+                data = json.load(f)
+            return self.load_from_records(data)
+
+        if download:
+            resp = requests.get(ANGEL_SCRIP_MASTER_URL, timeout=30)
+            resp.raise_for_status()
+            all_records = resp.json()
+            nifty_only = [
+                r for r in all_records
+                if str(r.get("exch_seg", "")).upper() == "NFO"
+                and str(r.get("name", "")).upper() == "NIFTY"
+            ]
+            os.makedirs(os.path.dirname(self.scrip_cache_path) or ".", exist_ok=True)
+            with open(self.scrip_cache_path, "w") as f:
+                json.dump(nifty_only, f)
+            return self.load_from_records(nifty_only)
+        return 0
+
+    def resolve_option_contract(
+        self,
+        spot_price: float,
+        option_type: str,
+        strike_offset: str = "ATM",
+        expiry: Optional[str] = None,
+        ref_date: Optional[datetime] = None,
+        explicit_strike: Optional[float] = None,
+    ) -> OptionContract:
+        opt_type = option_type.upper()
+        strike = (
+            float(explicit_strike)
+            if explicit_strike is not None
+            else self.get_strike_by_offset(spot_price, opt_type, strike_offset)
+        )
+
+        # Try loaded Angel ScripMaster first
+        if self.contracts:
+            target_expiries = [expiry.upper()] if expiry else self._active_expiries(ref_date)
+            for exp in target_expiries:
+                for c in self.contracts.values():
+                    if (
+                        c.option_type == opt_type
+                        and abs(c.strike - strike) < 0.01
+                        and c.expiry == exp
+                    ):
+                        return c
+            # Fallback match any nearest expiry with matching strike & type
+            for c in self.contracts.values():
+                if c.option_type == opt_type and abs(c.strike - strike) < 0.01:
+                    return c
+
+        # Deterministic synthetic contract for paper/backtest without scrip master
+        exp_dt = self.get_nearest_expiry_date(ref_date)
+        exp_code = expiry.upper() if expiry else self.format_angel_expiry(exp_dt)
+        strike_int = int(round(strike))
+        sym = f"NIFTY{exp_code}{strike_int}{opt_type}"
+        syn_token = f"SYN_{exp_code}_{strike_int}_{opt_type}"
+        return OptionContract(
+            symbol=sym,
+            token=syn_token,
+            strike=float(strike_int),
+            option_type=opt_type,
+            expiry=exp_dt.strftime("%d%b%Y").upper(),
+            lot_size=self.lot_size,
+            exchange="NFO",
+            underlying="NIFTY",
+        )
+
+    def _active_expiries(self, ref_date: Optional[datetime] = None) -> List[str]:
+        ref = (ref_date or datetime.now()).date()
+        valid = []
+        for exp in self.expiries:
+            for fmt in ("%d%b%Y", "%d%b%y"):
+                try:
+                    dt = datetime.strptime(exp, fmt).date()
+                    if dt >= ref:
+                        valid.append(exp)
+                    break
+                except ValueError:
+                    pass
+        return valid or self.expiries

@@ -1,0 +1,256 @@
+import json
+import os
+import time
+from datetime import datetime
+from typing import Callable, Dict, List, Optional
+
+import pandas as pd
+import pyotp
+from SmartApi import SmartConnect
+from SmartApi.smartWebSocketV2 import SmartWebSocketV2
+
+from .nifty_universe import NIFTY_SPOT_TOKEN, is_valid_nifty_fno_symbol, is_valid_nifty_spot
+
+
+class AngelFNOClient:
+    """
+    Angel SmartAPI client tailored strictly for NIFTY Spot & NIFTY F&O.
+    Supports TOTP authentication (user-supplied 6-digit TOTP or TOTP_SECRET via pyotp)
+    and token caching.
+    """
+
+    def __init__(
+        self,
+        api_key: str,
+        client_code: str,
+        password: str = "",
+        totp_secret: str = "",
+        tokens_path: str = "tokens.json",
+        smart_api_factory: Optional[Callable[[str], SmartConnect]] = None,
+    ):
+        self.api_key = api_key
+        self.client_code = client_code
+        self.password = password
+        self.totp_secret = totp_secret
+        self.tokens_path = tokens_path
+        self.smart_api = (
+            smart_api_factory(api_key) if smart_api_factory else SmartConnect(api_key=api_key)
+        )
+        self.session_data: Optional[dict] = None
+        self.auth_token: Optional[str] = None
+        self.refresh_token: Optional[str] = None
+        self.feed_token: Optional[str] = None
+
+    def resolve_totp(
+        self,
+        totp_code: Optional[str] = None,
+        prompt_fn: Optional[Callable[[str], str]] = None,
+    ) -> str:
+        """
+        Resolves a 6-digit TOTP code in priority order:
+        1. Explicitly passed `totp_code` (e.g. CLI --totp or caller input)
+        2. `self.totp_secret` via pyotp
+        3. Interactive prompt_fn (defaults to `input`)
+        """
+        if totp_code and str(totp_code).strip():
+            code = str(totp_code).strip()
+            if not (code.isdigit() and len(code) == 6):
+                raise ValueError(f"Invalid TOTP format: expected 6 digits, got {code!r}")
+            return code
+
+        if self.totp_secret and str(self.totp_secret).strip():
+            return pyotp.TOTP(self.totp_secret.strip()).now()
+
+        prompter = prompt_fn or input
+        entered = str(prompter("Enter 6-digit Angel One TOTP: ")).strip()
+        if not (entered.isdigit() and len(entered) == 6):
+            raise ValueError(f"Invalid TOTP format: expected 6 digits, got {entered!r}")
+        return entered
+
+    def login_with_totp(
+        self,
+        totp_code: Optional[str] = None,
+        use_cached_tokens: bool = True,
+        prompt_fn: Optional[Callable[[str], str]] = None,
+    ) -> bool:
+        """
+        Authenticates with Angel SmartAPI using Client Code, Password/MPIN, and TOTP.
+        """
+        if use_cached_tokens and self.load_tokens():
+            return True
+
+        if not all([self.api_key, self.client_code, self.password]):
+            raise ValueError("Missing ANGEL_API_KEY, ANGEL_CLIENT_CODE, or ANGEL_PASSWORD.")
+
+        totp = self.resolve_totp(totp_code=totp_code, prompt_fn=prompt_fn)
+        response = self.smart_api.generateSession(self.client_code, self.password, totp)
+
+        if not response or not response.get("status"):
+            msg = response.get("message") if isinstance(response, dict) else str(response)
+            raise RuntimeError(f"Angel TOTP login failed: {msg}")
+
+        data = response.get("data", {})
+        self.auth_token = data.get("jwtToken")
+        self.refresh_token = data.get("refreshToken")
+        self.feed_token = data.get("feedToken") or self.smart_api.getfeedToken()
+        self.session_data = {
+            "jwtToken": self.auth_token,
+            "refreshToken": self.refresh_token,
+            "feedToken": self.feed_token,
+            "clientCode": self.client_code,
+            "savedAt": datetime.now().isoformat(),
+        }
+
+        if self.auth_token:
+            self.smart_api.setAccessToken(self.auth_token)
+        if self.refresh_token:
+            self.smart_api.setRefreshToken(self.refresh_token)
+        if self.feed_token:
+            self.smart_api.setFeedToken(self.feed_token)
+        self.smart_api.setUserId(self.client_code)
+
+        self.save_tokens()
+        return True
+
+    def save_tokens(self) -> None:
+        if not self.session_data:
+            return
+        with open(self.tokens_path, "w") as f:
+            json.dump(self.session_data, f, indent=2)
+
+    def load_tokens(self) -> bool:
+        if not os.path.exists(self.tokens_path):
+            return False
+        try:
+            with open(self.tokens_path, "r") as f:
+                data = json.load(f)
+            jwt = data.get("jwtToken")
+            if not jwt:
+                return False
+            self.session_data = data
+            self.auth_token = jwt
+            self.refresh_token = data.get("refreshToken")
+            self.feed_token = data.get("feedToken")
+
+            self.smart_api.setAccessToken(self.auth_token)
+            if self.feed_token:
+                self.smart_api.setFeedToken(self.feed_token)
+            if self.refresh_token:
+                self.smart_api.setRefreshToken(self.refresh_token)
+            self.smart_api.setUserId(self.client_code)
+            return True
+        except Exception:
+            return False
+
+    def get_ltp(self, exchange: str, tradingsymbol: str, symboltoken: str) -> Optional[float]:
+        if exchange == "NSE" and not is_valid_nifty_spot(symbol=tradingsymbol, token=symboltoken):
+            raise ValueError(f"Only NIFTY spot allowed on NSE, got {tradingsymbol}/{symboltoken}")
+        if exchange == "NFO" and not is_valid_nifty_fno_symbol(tradingsymbol, exchange="NFO"):
+            raise ValueError(f"Only NIFTY F&O allowed on NFO, got {tradingsymbol}")
+        if exchange not in {"NSE", "NFO"}:
+            raise ValueError(f"Unsupported exchange for NIFTY F&O engine: {exchange}")
+
+        resp = self.smart_api.ltpData(exchange, tradingsymbol, str(symboltoken))
+        if resp and resp.get("status") and resp.get("data"):
+            return float(resp["data"]["ltp"])
+        return None
+
+    def get_basket_margin(self, positions: List[dict]) -> Optional[float]:
+        """
+        Calls Angel SmartAPI Margin Calculator API (`getMarginApi`) for multi-leg basket
+        (e.g. BUY hedge leg + SELL short leg) to fetch exact broker SPAN + Exposure margin.
+        """
+        try:
+            resp = self.smart_api.getMarginApi({"positions": positions})
+            if resp and resp.get("status") and resp.get("data"):
+                total = resp["data"].get("totalMarginRequired")
+                if total is not None:
+                    return float(total)
+        except Exception:
+            return None
+        return None
+
+    def fetch_historical_data(
+        self,
+        token: str,
+        interval: str,
+        from_date: str,
+        to_date: str,
+        exchange: str = "NSE",
+        tradingsymbol: Optional[str] = None,
+        cache_dir: str = "data/historical",
+    ) -> pd.DataFrame:
+        if exchange == "NSE" and str(token) != NIFTY_SPOT_TOKEN:
+            raise ValueError(f"Only NIFTY Spot token {NIFTY_SPOT_TOKEN} is allowed on NSE.")
+        if exchange == "NFO" and tradingsymbol and not is_valid_nifty_fno_symbol(tradingsymbol, exchange="NFO"):
+            raise ValueError(f"Only NIFTY F&O contracts allowed, got {tradingsymbol}")
+
+        os.makedirs(cache_dir, exist_ok=True)
+        f_clean = from_date.replace(" ", "_").replace(":", "")
+        t_clean = to_date.replace(" ", "_").replace(":", "")
+        cache_file = os.path.join(cache_dir, f"{exchange}_{token}_{interval}_{f_clean}_{t_clean}.csv")
+
+        if os.path.exists(cache_file):
+            df = pd.read_csv(cache_file)
+            df["timestamp"] = pd.to_datetime(df["timestamp"])
+            return df
+
+        start_dt = datetime.strptime(from_date, "%Y-%m-%d %H:%M")
+        end_dt = datetime.strptime(to_date, "%Y-%m-%d %H:%M")
+        max_days = 20 if "MINUTE" in interval else 90
+
+        minute_map = {
+            "ONE_MINUTE": 1,
+            "THREE_MINUTE": 3,
+            "FIVE_MINUTE": 5,
+            "FIFTEEN_MINUTE": 15,
+            "THIRTY_MINUTE": 30,
+            "ONE_HOUR": 60,
+            "ONE_DAY": 1440,
+        }
+        delta_mins = minute_map.get(interval, 1440)
+
+        all_dfs = []
+        current_start = start_dt
+        while current_start < end_dt:
+            current_end = min(end_dt, current_start + pd.Timedelta(days=max_days))
+            params = {
+                "exchange": exchange,
+                "symboltoken": str(token),
+                "interval": interval,
+                "fromdate": current_start.strftime("%Y-%m-%d %H:%M"),
+                "todate": current_end.strftime("%Y-%m-%d %H:%M"),
+            }
+            data = self.smart_api.getCandleData(params)
+            if data and data.get("status") and data.get("data"):
+                cols = ["timestamp", "open", "high", "low", "close", "volume"]
+                chunk = pd.DataFrame(data["data"], columns=cols)
+                chunk["timestamp"] = pd.to_datetime(chunk["timestamp"])
+                for col in ["open", "high", "low", "close", "volume"]:
+                    chunk[col] = pd.to_numeric(chunk[col])
+                all_dfs.append(chunk)
+            current_start = current_end + pd.Timedelta(minutes=delta_mins)
+            time.sleep(0.35)
+
+        if not all_dfs:
+            return pd.DataFrame()
+
+        final_df = (
+            pd.concat(all_dfs)
+            .drop_duplicates(subset=["timestamp"])
+            .sort_values("timestamp")
+            .reset_index(drop=True)
+        )
+        final_df.to_csv(cache_file, index=False)
+        return final_df
+
+    def create_websocket(self) -> Optional[SmartWebSocketV2]:
+        if not self.auth_token or not self.feed_token:
+            if not self.load_tokens():
+                return None
+        return SmartWebSocketV2(
+            auth_token=self.auth_token,
+            api_key=self.api_key,
+            client_code=self.client_code,
+            feed_token=self.feed_token,
+        )

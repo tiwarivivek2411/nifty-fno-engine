@@ -1,0 +1,14 @@
+.env
+config/local_config.json
+tokens.json
+data/
+logs/
+error_reports/
+backtest_reports/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.DS_Store
+venv/
+.venv/

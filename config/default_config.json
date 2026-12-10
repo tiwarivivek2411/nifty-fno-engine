@@ -1,0 +1,107 @@
+{
+  "account": {
+    "starting_balance": 1000000.0,
+    "plain_buy_max_pct": 0.05,
+    "hedged_trade_max_pct": 0.10,
+    "max_open_positions": 5,
+    "brokerage_per_order": 20.0,
+    "statutory_charges_pct": 0.0008
+  },
+  "nifty": {
+    "underlying": "NIFTY",
+    "spot_token": "99926000",
+    "spot_exchange": "NSE",
+    "fno_exchange": "NFO",
+    "lot_size": 75,
+    "strike_step": 50,
+    "hedge_width_steps": 4,
+    "default_iv": 0.14,
+    "risk_free_rate": 0.065,
+    "expiry_weekday": 3,
+    "auto_square_off_time": "15:15"
+  },
+  "risk_management": {
+    "equity_baseline_sl_pct": 0.02,
+    "equity_baseline_tp_pct": 0.03,
+    "fno_sl_multiplier_range": [10, 20],
+    "default_sl_tp_preset": "FIXED_15X",
+    "sl_tp_presets": {
+      "FIXED_10X": {
+        "mode": "FIXED_PCT",
+        "multiplier": 10,
+        "sl_pct": 0.20,
+        "tp_pct": 0.40
+      },
+      "FIXED_15X": {
+        "mode": "FIXED_PCT",
+        "multiplier": 15,
+        "sl_pct": 0.30,
+        "tp_pct": 0.60
+      },
+      "FIXED_20X": {
+        "mode": "FIXED_PCT",
+        "multiplier": 20,
+        "sl_pct": 0.40,
+        "tp_pct": 0.80
+      },
+      "TRAILING_10X": {
+        "mode": "TRAILING_SL",
+        "multiplier": 10,
+        "sl_pct": 0.20,
+        "tp_pct": 0.60,
+        "trail_pct": 0.15
+      },
+      "TRAILING_15X": {
+        "mode": "TRAILING_SL",
+        "multiplier": 15,
+        "sl_pct": 0.30,
+        "tp_pct": 0.80,
+        "trail_pct": 0.20
+      },
+      "BREAKEVEN_15X": {
+        "mode": "BREAKEVEN_TRAIL",
+        "multiplier": 15,
+        "sl_pct": 0.30,
+        "tp_pct": 0.70,
+        "breakeven_trigger_pct": 0.20,
+        "trail_pct": 0.15
+      },
+      "STEP_TRAIL_20X": {
+        "mode": "STEP_TRAIL",
+        "multiplier": 20,
+        "sl_pct": 0.40,
+        "tp_pct": 0.80,
+        "steps": [
+          [0.20, 0.00],
+          [0.40, 0.20],
+          [0.60, 0.40]
+        ]
+      },
+      "ATR_DYNAMIC_15X": {
+        "mode": "ATR_DYNAMIC",
+        "multiplier": 15,
+        "sl_pct": 0.30,
+        "tp_pct": 0.60,
+        "atr_sl_mult": 1.5,
+        "atr_tp_mult": 3.0
+      },
+      "SIGNAL_ONLY": {
+        "mode": "NONE_SIGNAL_ONLY",
+        "multiplier": 0,
+        "sl_pct": 0.0,
+        "tp_pct": 0.0
+      }
+    }
+  },
+  "webhook": {
+    "host": "127.0.0.1",
+    "port": 5055,
+    "interval": "FIVE_MINUTE"
+  },
+  "paper_trading": {
+    "ledger_dir": "data/paper_trades",
+    "trades_csv": "data/paper_trades/paper_trades.csv",
+    "trades_jsonl": "data/paper_trades/trades.jsonl",
+    "state_json": "data/paper_trades/portfolio_state.json"
+  }
+}
