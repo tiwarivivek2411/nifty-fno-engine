@@ -1,6 +1,7 @@
 from datetime import datetime
 import os
 import threading
+from urllib.parse import quote
 from typing import Any, Callable, Dict, Optional
 
 from flask import Flask, Response, jsonify, render_template_string, request
@@ -12,6 +13,8 @@ from .leaderboard_ui import render_leaderboard_html
 from .nifty_universe import NIFTY_SPOT_TOKEN, is_valid_nifty_spot, validate_nifty_payload
 from .strategy_factory import StrategyFactory
 from .totp_notifier import extract_totp_code, parse_whatsapp_inbound
+from .trades_data import build_trades_payload, is_safe_key
+from .trades_ui import render_trades_html
 
 
 _MOBILE_TOTP_HTML = """<!doctype html>
@@ -429,6 +432,39 @@ def create_webhook_app(
             render_leaderboard_html(api_url="/leaderboard", refresh_seconds=60, limit=20),
             mimetype="text/html",
         )
+
+    @app.get("/trades")
+    def trades_page():
+        """Trades page for one strategy; linked from each leaderboard row."""
+        key = request.args.get("key", "")
+        if not is_safe_key(key):
+            return Response("Invalid strategy key", status=400, mimetype="text/plain")
+        return Response(
+            render_trades_html(
+                api_url="/api/trades?key=" + quote(key),
+                key=key,
+                back_url="/leaderboard/top",
+                refresh_seconds=30,
+            ),
+            mimetype="text/html",
+        )
+
+    @app.get("/api/trades")
+    def trades_api():
+        key = request.args.get("key", "")
+        if not is_safe_key(key):
+            return jsonify({"error": "invalid strategy key"}), 400
+        engine = engines.get(key)
+        if engine is None:
+            return jsonify({"error": "unknown strategy"}), 404
+        payload = build_trades_payload(
+            engine.ledger.csv_path,
+            key,
+            starting_balance=engine.ledger.starting_balance,
+        )
+        if payload is None:
+            return jsonify({"error": "no ledger for strategy"}), 404
+        return jsonify(payload)
 
     @app.get("/paper-trades")
     def paper_trades():

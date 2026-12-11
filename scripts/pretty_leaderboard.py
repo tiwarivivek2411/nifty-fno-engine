@@ -29,13 +29,15 @@ import time
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Dict, List, Optional, Tuple
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_DIR not in sys.path:
     sys.path.insert(0, REPO_DIR)
 
 from src.leaderboard_ui import dedupe_and_rank, render_leaderboard_html  # noqa: E402
+from src.trades_data import build_trades_payload, is_safe_key  # noqa: E402
+from src.trades_ui import render_trades_html  # noqa: E402
 
 MAX_POINTS = 240
 
@@ -104,6 +106,14 @@ class SnapshotStore:
             return cached[2] if cached else None
         self._file_cache[path] = (mtime_ns, size, row)
         return row
+
+    def read_state(self, key: str) -> Optional[dict]:
+        path = os.path.join(self.matrix_dir, f"{key}_state.json")
+        try:
+            stat = os.stat(path)
+        except OSError:
+            return None
+        return self._read_state(path, stat.st_mtime_ns, stat.st_size)
 
     def poll(self) -> dict:
         rows: List[dict] = []
@@ -220,6 +230,19 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
 
+    def _query_key(self) -> str:
+        query = parse_qs(urlparse(self.path).query)
+        return (query.get("key") or [""])[0]
+
+    def _trades_payload(self, key: str) -> Optional[dict]:
+        state = self.store.read_state(key)
+        starting = _safe_float(state.get("starting_balance")) if state else 1_000_000.0
+        return build_trades_payload(
+            os.path.join(self.store.matrix_dir, f"{key}.csv"),
+            key,
+            starting_balance=starting,
+        )
+
     def do_GET(self):  # noqa: N802
         path = urlparse(self.path).path
         if path in ("/", "/leaderboard", "/leaderboard/top"):
@@ -230,9 +253,31 @@ class Handler(BaseHTTPRequestHandler):
                 title="NIFTY F&O — Live Algo Leaderboard",
             )
             self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
+        elif path == "/trades":
+            key = self._query_key()
+            if not is_safe_key(key):
+                self._send(400, b'{"error":"invalid strategy key"}', "application/json")
+                return
+            html = render_trades_html(
+                api_url="/api/trades?key=" + quote(key),
+                key=key,
+                back_url="/leaderboard/top",
+                refresh_seconds=self.refresh_seconds,
+            )
+            self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
         elif path == "/api/leaderboard/top":
             payload = json.dumps(self.store.snapshot(), separators=(",", ":")).encode("utf-8")
             self._send(200, payload, "application/json")
+        elif path == "/api/trades":
+            key = self._query_key()
+            if not is_safe_key(key):
+                self._send(400, b'{"error":"invalid strategy key"}', "application/json")
+                return
+            payload = self._trades_payload(key)
+            if payload is None:
+                self._send(404, b'{"error":"no ledger for strategy"}', "application/json")
+                return
+            self._send(200, json.dumps(payload, separators=(",", ":")).encode("utf-8"), "application/json")
         elif path == "/health":
             self._send(200, b'{"status":"ok"}', "application/json")
         else:

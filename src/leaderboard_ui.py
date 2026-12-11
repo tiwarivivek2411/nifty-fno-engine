@@ -155,6 +155,9 @@ _TEMPLATE = r"""<!doctype html>
   .rank { font-weight: 700; color: var(--muted); font-variant-numeric: tabular-nums; }
   .rank.r1 { color: var(--gold); } .rank.r2 { color: #cbd5e1; } .rank.r3 { color: #d97706; }
   .algo { font-weight: 600; }
+  .algo a { color: inherit; text-decoration: none; }
+  .algo a:hover { color: var(--accent); text-decoration: underline; }
+  .algo .go { color: var(--accent); font-size: 0.72em; margin-left: 3px; opacity: 0.8; }
   .tags { display: flex; gap: 4px; flex-wrap: nowrap; }
   .tag { font-size: 0.65rem; padding: 2px 6px; border-radius: 6px; background: #16233d; color: #9fb3d1;
          border: 1px solid #223252; }
@@ -179,7 +182,7 @@ _TEMPLATE = r"""<!doctype html>
   <div>
     <span class="live"><span class="dot"></span> Live</span>
     <h1>__TITLE__</h1>
-    <div class="sub">Top __LIMIT__ strategies by total P&amp;L &middot; auto-refreshes every __REFRESH_SECONDS__s</div>
+    <div class="sub">Top __LIMIT__ strategies by total P&amp;L &middot; click an algo for its trades &middot; auto-refreshes every __REFRESH_SECONDS__s</div>
   </div>
   <div class="chips">
     <span class="chip">Engines <b id="chip-engines">–</b></span>
@@ -258,6 +261,7 @@ function normalize(rows) {
     if (!prev || pnl > prev.pnl) {
       picked.set(key, {
         key: r.history_key || r.strategy_key || key,
+        strategy: r.strategy_key || "",
         algo: r.algo || "?",
         mode: r.execution_mode || "?",
         sl: r.sl_tp_preset || "?",
@@ -333,7 +337,14 @@ function render(top, meta) {
     const tr = el("tr");
     const rank = el("td", "rank" + (r.rank <= 3 ? " r" + r.rank : ""), String(r.rank));
     tr.appendChild(rank);
-    tr.appendChild(el("td", "algo", r.algo));
+    const algoTd = el("td", "algo");
+    const algoLink = el("a");
+    algoLink.href = "/trades?key=" + encodeURIComponent(r.strategy || "");
+    algoLink.title = "View trades for " + r.algo;
+    algoLink.appendChild(document.createTextNode(r.algo));
+    algoLink.appendChild(el("span", "go", "↗"));
+    algoTd.appendChild(algoLink);
+    tr.appendChild(algoTd);
 
     const strat = el("td");
     const tags = el("div", "tags");
