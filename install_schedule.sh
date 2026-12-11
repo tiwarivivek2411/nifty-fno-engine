@@ -85,5 +85,5 @@ launchctl bootstrap "${USER_DOMAIN}" "${PLIST_PATH}"
 launchctl enable "${USER_DOMAIN}/${LABEL}" >/dev/null 2>&1 || true
 
 echo "Installed and loaded ${LABEL} -> ${PLIST_PATH}"
-echo "Schedule: Mon-Fri 09:00 AM (using existing pmset wake schedule)"
+echo "Schedule: Mon-Fri 08:00 AM (using existing pmset wake schedule)"
 echo "Logs: ${LOG_DIR}/launchd_stdout.log and ${LOG_DIR}/launchd_stderr.log"
