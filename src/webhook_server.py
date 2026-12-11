@@ -3,11 +3,12 @@ import os
 import threading
 from typing import Any, Callable, Dict, Optional
 
-from flask import Flask, jsonify, render_template_string, request
+from flask import Flask, Response, jsonify, render_template_string, request
 
 from .angel_client import AngelFNOClient
 from .data_feed import NiftyTickToCandleAggregator, parse_timeframe, parse_timeframe_list
 from .engine import PaperTradingEngine
+from .leaderboard_ui import render_leaderboard_html
 from .nifty_universe import NIFTY_SPOT_TOKEN, is_valid_nifty_spot, validate_nifty_payload
 from .strategy_factory import StrategyFactory
 from .totp_notifier import extract_totp_code, parse_whatsapp_inbound
@@ -420,6 +421,14 @@ def create_webhook_app(
     @app.get("/leaderboard")
     def leaderboard():
         return jsonify({"leaderboard": StrategyFactory.build_leaderboard(engines)})
+
+    @app.get("/leaderboard/top")
+    def leaderboard_top():
+        """Beautified top-20 dashboard (reads the same JSON as /leaderboard)."""
+        return Response(
+            render_leaderboard_html(api_url="/leaderboard", refresh_seconds=60, limit=20),
+            mimetype="text/html",
+        )
 
     @app.get("/paper-trades")
     def paper_trades():

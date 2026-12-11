@@ -1,0 +1,285 @@
+#!/usr/bin/env python3
+"""Beautified live leaderboard sidecar for the NIFTY F&O engine.
+
+Why a sidecar?
+--------------
+The live engine already owns port 5055 and its Flask routes cannot be added to
+a *running* process. This script reads the per-engine state files that the
+live process already writes (``data/paper_trades/matrix/*_state.json``) and
+serves a pretty top-N dashboard on a **separate** port, without touching,
+restarting or even calling the live process.
+
+It also keeps an in-memory/on-disk P&L history so the dashboard can draw a
+sparkline per strategy "over time".
+
+Usage
+-----
+    python3 scripts/pretty_leaderboard.py                 # http://127.0.0.1:5057
+    python3 scripts/pretty_leaderboard.py --once          # print top 20, exit
+    python3 scripts/pretty_leaderboard.py --port 5058 --interval 30
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import threading
+import time
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Dict, List, Optional, Tuple
+from urllib.parse import urlparse
+
+REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if REPO_DIR not in sys.path:
+    sys.path.insert(0, REPO_DIR)
+
+from src.leaderboard_ui import dedupe_and_rank, render_leaderboard_html  # noqa: E402
+
+MAX_POINTS = 240
+
+
+def _safe_float(value) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _safe_int(value) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+class SnapshotStore:
+    """Scans the live state directory and keeps a cached, ranked snapshot."""
+
+    def __init__(self, matrix_dir: str, history_file: str, limit: int = 20):
+        self.matrix_dir = matrix_dir
+        self.history_file = history_file
+        self.limit = limit
+        self._file_cache: Dict[str, Tuple[int, int, dict]] = {}
+        self._history: Dict[str, List[List[float]]] = {}
+        self._lock = threading.Lock()
+        self._top: List[dict] = []
+        self._engines = 0
+        self._updated_at: Optional[str] = None
+        self._load_history()
+
+    # -- persistence -----------------------------------------------------
+    def _load_history(self) -> None:
+        try:
+            with open(self.history_file) as fh:
+                data = json.load(fh)
+            if isinstance(data, dict):
+                self._history = {
+                    str(k): [[float(p[0]), float(p[1])] for p in pts if isinstance(p, list) and len(p) == 2][-MAX_POINTS:]
+                    for k, pts in data.items()
+                }
+        except (OSError, ValueError, TypeError):
+            self._history = {}
+
+    def _save_history(self) -> None:
+        try:
+            os.makedirs(os.path.dirname(self.history_file) or ".", exist_ok=True)
+            tmp = f"{self.history_file}.tmp"
+            with open(tmp, "w") as fh:
+                json.dump(self._history, fh)
+            os.replace(tmp, self.history_file)
+        except OSError:
+            pass
+
+    # -- scan ------------------------------------------------------------
+    def _read_state(self, path: str, mtime_ns: int, size: int) -> Optional[dict]:
+        cached = self._file_cache.get(path)
+        if cached and cached[0] == mtime_ns and cached[1] == size:
+            return cached[2]
+        try:
+            with open(path) as fh:
+                row = json.load(fh)
+        except (OSError, ValueError):
+            return cached[2] if cached else None
+        self._file_cache[path] = (mtime_ns, size, row)
+        return row
+
+    def poll(self) -> dict:
+        rows: List[dict] = []
+        engines = 0
+        try:
+            entries = list(os.scandir(self.matrix_dir))
+        except OSError:
+            entries = []
+        for entry in entries:
+            if not entry.name.endswith("_state.json"):
+                continue
+            engines += 1
+            try:
+                stat = entry.stat()
+            except OSError:
+                continue
+            state = self._read_state(entry.path, stat.st_mtime_ns, stat.st_size)
+            if not state:
+                continue
+            realized = _safe_float(state.get("realized_pnl"))
+            unrealized = _safe_float(state.get("unrealized_pnl"))
+            total = realized + unrealized
+            starting = _safe_float(state.get("starting_balance")) or 1_000_000.0
+            rows.append(
+                {
+                    "strategy_key": entry.name[: -len("_state.json")],
+                    "algo": state.get("algo"),
+                    "execution_mode": state.get("execution_mode"),
+                    "sl_tp_preset": state.get("sl_tp_preset"),
+                    "timeframe": state.get("timeframe"),
+                    "dte_mode": state.get("dte_mode"),
+                    "strike_offset": state.get("strike_offset"),
+                    "total_pnl": total,
+                    "return_pct": round((total / starting) * 100.0, 2),
+                    "closed_trades": _safe_int(state.get("closed_trades_count")),
+                    "win_rate_pct": _safe_float(state.get("win_rate_pct")),
+                    "open_positions": _safe_int(state.get("open_positions_count")),
+                    "last_timestamp": state.get("last_timestamp"),
+                }
+            )
+
+        ranked = dedupe_and_rank(rows, limit=max(self.limit, 60))
+        now_ms = int(time.time() * 1000)
+        for row in ranked[:60]:
+            key = row.get("history_key") or row["strategy_key"] or row["algo"]
+            points = self._history.setdefault(key, [])
+            points.append([now_ms, float(row["total_pnl"])])
+            if len(points) > MAX_POINTS:
+                del points[: len(points) - MAX_POINTS]
+
+        top = ranked[: self.limit]
+        snapshot = {
+            "updated_at": datetime.now().isoformat(timespec="seconds"),
+            "engines": engines,
+            "count": len(top),
+            "top": top,
+            "history": {
+                (r.get("history_key") or r["strategy_key"]): self._history.get(
+                    r.get("history_key") or r["strategy_key"], []
+                )
+                for r in top
+            },
+        }
+        with self._lock:
+            self._top = top
+            self._engines = engines
+            self._updated_at = snapshot["updated_at"]
+            self._save_history()
+        return snapshot
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return {
+                "updated_at": self._updated_at,
+                "engines": self._engines,
+                "count": len(self._top),
+                "top": list(self._top),
+                "history": {
+                    (r.get("history_key") or r["strategy_key"]): self._history.get(
+                        r.get("history_key") or r["strategy_key"], []
+                    )
+                    for r in self._top
+                },
+            }
+
+
+def _poller(store: SnapshotStore, interval: float, stop: threading.Event) -> None:
+    while not stop.is_set():
+        started = time.time()
+        try:
+            store.poll()
+        except Exception as exc:  # keep the dashboard alive on any scan error
+            print(f"[leaderboard] scan error: {exc}", file=sys.stderr)
+        elapsed = time.time() - started
+        stop.wait(max(5.0, interval - elapsed))
+
+
+class Handler(BaseHTTPRequestHandler):
+    store: SnapshotStore
+    limit: int = 20
+    refresh_seconds: int = 60
+
+    def log_message(self, fmt, *args):  # keep the console quiet
+        return
+
+    def _send(self, status: int, body: bytes, content_type: str) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def do_GET(self):  # noqa: N802
+        path = urlparse(self.path).path
+        if path in ("/", "/leaderboard", "/leaderboard/top"):
+            html = render_leaderboard_html(
+                api_url="/api/leaderboard/top",
+                refresh_seconds=self.refresh_seconds,
+                limit=self.limit,
+                title="NIFTY F&O — Live Algo Leaderboard",
+            )
+            self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
+        elif path == "/api/leaderboard/top":
+            payload = json.dumps(self.store.snapshot(), separators=(",", ":")).encode("utf-8")
+            self._send(200, payload, "application/json")
+        elif path == "/health":
+            self._send(200, b'{"status":"ok"}', "application/json")
+        else:
+            self._send(404, b'{"error":"not found"}', "application/json")
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description="Pretty top-N live leaderboard sidecar")
+    parser.add_argument("--matrix-dir", default=os.path.join(REPO_DIR, "data", "paper_trades", "matrix"))
+    parser.add_argument("--history-file", default=os.path.join(REPO_DIR, "data", "leaderboard_history.json"))
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=5057)
+    parser.add_argument("--interval", type=float, default=60.0, help="Seconds between state scans")
+    parser.add_argument("--limit", type=int, default=20)
+    parser.add_argument("--once", action="store_true", help="Print the top-N snapshot and exit")
+    return parser.parse_args(argv)
+
+
+def main(argv=None) -> int:
+    args = parse_args(argv)
+    store = SnapshotStore(args.matrix_dir, args.history_file, limit=args.limit)
+
+    if args.once:
+        snapshot = store.poll()
+        print(json.dumps(snapshot["top"], indent=2))
+        print(f"\nScanned {snapshot['engines']} engines at {snapshot['updated_at']}")
+        return 0
+
+    stop = threading.Event()
+    thread = threading.Thread(target=_poller, args=(store, args.interval, stop), daemon=True)
+    thread.start()
+
+    Handler.store = store
+    Handler.limit = args.limit
+    Handler.refresh_seconds = max(5, int(args.interval))
+    server = ThreadingHTTPServer((args.host, args.port), Handler)
+    print(f"Pretty leaderboard: http://{args.host}:{args.port}/leaderboard/top")
+    print(f"Reading state from: {args.matrix_dir} (scan every {int(args.interval)}s)")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop.set()
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
