@@ -347,7 +347,17 @@ class AngelFNOClient:
                 "fromdate": current_start.strftime("%Y-%m-%d %H:%M"),
                 "todate": current_end.strftime("%Y-%m-%d %H:%M"),
             }
-            data = self.smart_api.getCandleData(params)
+            data = None
+            for attempt in range(4):
+                try:
+                    data = self.smart_api.getCandleData(params)
+                    break
+                except Exception as exc:
+                    msg = str(exc).lower()
+                    if attempt < 3 and ("access" in msg or "rate" in msg or "exceed" in msg):
+                        time.sleep(1.5 * (2 ** attempt))
+                        continue
+                    raise
             if data and data.get("status") and data.get("data"):
                 cols = ["timestamp", "open", "high", "low", "close", "volume"]
                 chunk = pd.DataFrame(data["data"], columns=cols)

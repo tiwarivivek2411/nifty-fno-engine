@@ -197,14 +197,18 @@ def bootstrap_live_from_0915(
     tfs = sorted({getattr(eng, "timeframe", parse_timeframe_list(interval)[0]) for eng in engines.values()})
     base_angel_interval = "ONE_MINUTE" if len(tfs) > 1 or parse_timeframe(tfs[0])[1] < 60 else parse_timeframe(tfs[0])[2]
 
-    df = client.fetch_historical_data(
-        NIFTY_SPOT_TOKEN,
-        base_angel_interval,
-        warmup_start,
-        end_str,
-        exchange="NSE",
-        use_cache=False,
-    )
+    try:
+        df = client.fetch_historical_data(
+            NIFTY_SPOT_TOKEN,
+            base_angel_interval,
+            warmup_start,
+            end_str,
+            exchange="NSE",
+            use_cache=False,
+        )
+    except Exception as exc:
+        print(f"Warning: 09:15 bootstrap fetch failed ({exc}); continuing with live feed.")
+        return {"warmup_candles": 0, "today_candles": 0, "replayed_candles": 0}
     if df is None or df.empty:
         return {"warmup_candles": 0, "today_candles": 0, "replayed_candles": 0}
 
@@ -369,6 +373,7 @@ def main():
     parser.add_argument("--no-replay-today", action="store_true", help="Warm up only without replaying today's 09:15 candles")
     parser.add_argument("--no-status-server", action="store_true", help="Disable HTTP status/webhook server in live mode")
     parser.add_argument("--keep-open-on-exit", action="store_true", help="Keep open positions persisted on Ctrl+C exit")
+    parser.add_argument("--exit-after-close", action="store_true", help="Exit cleanly after 15:35 market close (for daily launchd restarts)")
     args = parser.parse_args()
 
     config = load_config(args.config)
@@ -729,6 +734,9 @@ def main():
         print(f"Live NIFTY F&O Paper Trading ({','.join(timeframes)}) running ({len(engines)} engines). Press Ctrl+C to exit.")
         try:
             while True:
+                if args.exit_after_close and datetime.now().strftime("%H:%M") >= "15:35":
+                    print(f"[{datetime.now().strftime('%H:%M:%S')}] Market closed (>= 15:35); shutting down cleanly.")
+                    break
                 time.sleep(60)
                 top = StrategyFactory.build_leaderboard(engines)[:5]
                 if top:
@@ -738,6 +746,8 @@ def main():
                         f"Top={best['strategy_key']} PnL=Rs {best['total_pnl']:,.2f} ({best['return_pct']}%)"
                     )
         except KeyboardInterrupt:
+            pass
+        finally:
             feed.stop()
             if not args.keep_open_on_exit:
                 for eng in engines.values():

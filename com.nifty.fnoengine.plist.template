@@ -31,6 +31,7 @@
         <string>1m,3m,5m,15m</string>
         <string>--sl-tp</string>
         <string>SL10_TP20,SL10_TP30,FIXED_10X,SL20_TP50,SL20_TP60,FIXED_15X,SL50_TP100</string>
+        <string>--exit-after-close</string>
     </array>
 
     <key>WorkingDirectory</key>
