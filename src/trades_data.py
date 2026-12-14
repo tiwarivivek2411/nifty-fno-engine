@@ -175,3 +175,56 @@ def build_trades_payload(
         "truncated": len(trades) > limit,
         "trades": trades[: max(1, limit)],
     }
+
+
+def daily_pnl_series(csv_path: str, starting_balance: float = 1_000_000.0) -> dict:
+    """Realized P&L per calendar day plus the cumulative curve and max drawdown.
+
+    Built from the EXIT rows of a strategy ledger (one row per leg, so hedged
+    exits are summed). Returned shape:
+        {"days": [{"date": "2026-12-11", "pnl": 1234.0, "cum": 1234.0}, ...],
+         "max_drawdown": 567.0, "max_drawdown_pct": 0.06}
+    ``max_drawdown`` is a positive magnitude of the deepest peak-to-trough dip.
+    """
+    empty = {"days": [], "max_drawdown": 0.0, "max_drawdown_pct": 0.0}
+    if not csv_path or not os.path.exists(csv_path):
+        return empty
+    try:
+        with open(csv_path, newline="") as fh:
+            rows = list(csv.DictReader(fh))
+    except OSError:
+        return empty
+
+    by_day: Dict[str, float] = {}
+    for row in rows:
+        if str(row.get("event_type", "")).upper() != "EXIT":
+            continue
+        ts = _parse_ts(row.get("timestamp"))
+        if ts is None:
+            continue
+        day = ts.strftime("%Y-%m-%d")
+        by_day[day] = by_day.get(day, 0.0) + _float(row.get("net_pnl"))
+
+    if not by_day:
+        return empty
+
+    days: List[dict] = []
+    cumulative = 0.0
+    peak = 0.0
+    max_dd = 0.0
+    for day in sorted(by_day):
+        pnl = round(by_day[day], 2)
+        cumulative = round(cumulative + pnl, 2)
+        peak = max(peak, cumulative)
+        max_dd = min(max_dd, cumulative - peak)
+        days.append({"date": day, "pnl": pnl, "cum": cumulative})
+
+    starting = _float(starting_balance) or 1_000_000.0
+    drawdown = round(-max_dd, 2)
+    if drawdown == 0:
+        drawdown = 0.0  # avoid JSON -0.0
+    return {
+        "days": days,
+        "max_drawdown": drawdown,
+        "max_drawdown_pct": round((drawdown / starting) * 100.0, 2),
+    }

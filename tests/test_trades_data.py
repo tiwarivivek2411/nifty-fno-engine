@@ -129,3 +129,29 @@ def test_open_position_is_listed_but_not_counted_as_closed(tmp_path):
 
 def test_missing_ledger_returns_none(tmp_path):
     assert build_trades_payload(os.path.join(tmp_path, "nope.csv"), "nope") is None
+
+
+def test_daily_pnl_series_and_drawdown(tmp_path):
+    from src.trades_data import daily_pnl_series
+
+    key = "stochastic__PLAIN_OPTION_BUY__SL50_TP100__5m__NO_0DTE__OTM"
+    path = _write(
+        tmp_path,
+        [
+            _row(event_type="EXIT", timestamp="2026-12-11 09:30:00", net_pnl="500"),
+            _row(event_type="EXIT", timestamp="2026-12-11 14:00:00", net_pnl="-700"),
+            _row(event_type="EXIT", timestamp="2026-12-14 10:00:00", net_pnl="900"),
+            # ENTRY rows must not count toward the daily series.
+            _row(timestamp="2026-12-14 11:00:00", net_pnl="12345"),
+        ],
+        key=key,
+    )
+
+    series = daily_pnl_series(path, starting_balance=1_000_000.0)
+    assert [d["date"] for d in series["days"]] == ["2026-12-11", "2026-12-14"]
+    assert [d["pnl"] for d in series["days"]] == [-200.0, 900.0]
+    assert [d["cum"] for d in series["days"]] == [-200.0, 700.0]
+    # Peak 0 -> trough -200 is the deepest dip.
+    assert series["max_drawdown"] == 200.0
+    assert series["max_drawdown_pct"] == 0.02
+    assert daily_pnl_series(os.path.join(tmp_path, "missing.csv"))["days"] == []

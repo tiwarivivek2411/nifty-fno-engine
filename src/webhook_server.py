@@ -9,11 +9,11 @@ from flask import Flask, Response, jsonify, render_template_string, request
 from .angel_client import AngelFNOClient
 from .data_feed import NiftyTickToCandleAggregator, parse_timeframe, parse_timeframe_list
 from .engine import PaperTradingEngine
-from .leaderboard_ui import render_leaderboard_html
+from .leaderboard_ui import dedupe_and_rank, render_leaderboard_html
 from .nifty_universe import NIFTY_SPOT_TOKEN, is_valid_nifty_spot, validate_nifty_payload
 from .strategy_factory import StrategyFactory
 from .totp_notifier import extract_totp_code, parse_whatsapp_inbound
-from .trades_data import build_trades_payload, is_safe_key
+from .trades_data import build_trades_payload, daily_pnl_series, is_safe_key
 from .trades_ui import render_trades_html
 
 
@@ -423,7 +423,27 @@ def create_webhook_app(
 
     @app.get("/leaderboard")
     def leaderboard():
-        return jsonify({"leaderboard": StrategyFactory.build_leaderboard(engines)})
+        rows = StrategyFactory.build_leaderboard(engines)
+        # Attach the daily realized-P&L series only for the rows the dashboard
+        # can display (its top-N, one per algorithm): reading 20 small ledgers
+        # per request is cheap, reading all 10k would not be.
+        try:
+            top_keys = {r.get("strategy_key") for r in dedupe_and_rank(rows, limit=20)}
+            for row in rows:
+                key = row.get("strategy_key")
+                engine = engines.get(key) if key in top_keys else None
+                if engine is None:
+                    continue
+                series = daily_pnl_series(
+                    engine.ledger.csv_path,
+                    starting_balance=engine.ledger.starting_balance,
+                )
+                row["daily"] = series["days"]
+                row["max_drawdown"] = series["max_drawdown"]
+                row["max_drawdown_pct"] = series["max_drawdown_pct"]
+        except Exception:  # the leaderboard must keep working even if a ledger is mid-write
+            pass
+        return jsonify({"leaderboard": rows})
 
     @app.get("/leaderboard/top")
     def leaderboard_top():

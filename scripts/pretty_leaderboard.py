@@ -36,7 +36,7 @@ if REPO_DIR not in sys.path:
     sys.path.insert(0, REPO_DIR)
 
 from src.leaderboard_ui import dedupe_and_rank, render_leaderboard_html  # noqa: E402
-from src.trades_data import build_trades_payload, is_safe_key  # noqa: E402
+from src.trades_data import build_trades_payload, daily_pnl_series, is_safe_key  # noqa: E402
 from src.trades_ui import render_trades_html  # noqa: E402
 
 MAX_POINTS = 240
@@ -107,6 +107,20 @@ class SnapshotStore:
         self._file_cache[path] = (mtime_ns, size, row)
         return row
 
+    def _attach_daily(self, row: dict) -> None:
+        key = row.get("strategy_key") or ""
+        series = {"days": [], "max_drawdown": 0.0, "max_drawdown_pct": 0.0}
+        if is_safe_key(key):
+            state = self.read_state(key)
+            starting = _safe_float(state.get("starting_balance")) if state else 1_000_000.0
+            series = daily_pnl_series(
+                os.path.join(self.matrix_dir, f"{key}.csv"),
+                starting_balance=starting,
+            )
+        row["daily"] = series["days"]
+        row["max_drawdown"] = series["max_drawdown"]
+        row["max_drawdown_pct"] = series["max_drawdown_pct"]
+
     def read_state(self, key: str) -> Optional[dict]:
         path = os.path.join(self.matrix_dir, f"{key}_state.json")
         try:
@@ -156,6 +170,8 @@ class SnapshotStore:
             )
 
         ranked = dedupe_and_rank(rows, limit=max(self.limit, 60))
+        for row in ranked[: self.limit]:
+            self._attach_daily(row)
         now_ms = int(time.time() * 1000)
         for row in ranked[:60]:
             key = row.get("history_key") or row["strategy_key"] or row["algo"]
