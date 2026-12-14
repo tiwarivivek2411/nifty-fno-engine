@@ -261,7 +261,7 @@ async function refresh() {
     if (!res.ok) throw new Error("HTTP " + res.status);
     data = await res.json();
     render();
-    document.getElementById("chip-updated").textContent = new Date().toLocaleTimeString();
+    document.getElementById("chip-updated").textContent = new Date().toLocaleTimeString("en-IN", {timeZone: "Asia/Kolkata", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: true}) + " IST";
     err.style.display = "none";
   } catch (e) {
     err.textContent = "Could not load trades: " + e.message;
