@@ -326,6 +326,14 @@ class TotpNotifier:
             click_url="",
         )
 
+    def send_alert(self, title: str, message: str, click_url: str = "") -> Dict[str, dict]:
+        """Send an operational alert (battery low, feed stall, etc.) to all channels."""
+        return self._dispatch_all(
+            title=title,
+            message=message,
+            click_url=click_url,
+        )
+
     def _dispatch_all(self, title: str, message: str, click_url: str = "") -> Dict[str, dict]:
         results: Dict[str, dict] = {}
         for ch in self.configured_channels():

@@ -3,13 +3,14 @@ import json
 import os
 import threading
 import time
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time as dt_time, timedelta
 from typing import Dict, Optional
 
 import pandas as pd
 from dotenv import load_dotenv
 
 from src.angel_client import AngelFNOClient
+from src.battery_monitor import BatteryMonitor
 from src.backtester import NiftyFNOBacktester
 from src.data_feed import (
     AngelNiftyWebSocketFeed,
@@ -19,6 +20,7 @@ from src.data_feed import (
     parse_timeframe_list,
     resample_ohlc_dataframe,
 )
+from src.feed_watchdog import FeedWatchdog
 from src.market_calendar import is_trading_day
 from src.nifty_universe import NIFTY_SPOT_TOKEN, NiftyUniverse
 from src.option_pricing import (
@@ -288,6 +290,14 @@ def _start_http_server_thread(app, host: str, port: int, description: str) -> bo
     return True
 
 
+def _is_live_market_window(dt: Optional[datetime] = None) -> bool:
+    """True on weekdays during NSE continuous trading hours (09:15-15:35 IST)."""
+    now = dt or datetime.now()
+    if now.weekday() >= 5:
+        return False
+    return dt_time(9, 15) <= now.time() < dt_time(15, 35)
+
+
 def main():
     parser = argparse.ArgumentParser(description="NIFTY F&O Paper Trading & Webhook Engine")
     parser.add_argument(
@@ -374,6 +384,35 @@ def main():
     parser.add_argument("--no-status-server", action="store_true", help="Disable HTTP status/webhook server in live mode")
     parser.add_argument("--keep-open-on-exit", action="store_true", help="Keep open positions persisted on Ctrl+C exit")
     parser.add_argument("--exit-after-close", action="store_true", help="Exit cleanly after 15:35 market close (for daily launchd restarts)")
+    parser.add_argument(
+        "--feed-stall-seconds",
+        type=float,
+        default=120.0,
+        help="Restart the Angel WebSocket feed when no ticks arrive for this many seconds during market hours",
+    )
+    parser.add_argument(
+        "--feed-restart-cooldown",
+        type=float,
+        default=60.0,
+        help="Minimum seconds between automatic WebSocket feed restarts",
+    )
+    parser.add_argument(
+        "--battery-alert-percent",
+        type=int,
+        default=5,
+        help="Send a phone alert when laptop battery is at or below this percentage while discharging",
+    )
+    parser.add_argument(
+        "--battery-poll-seconds",
+        type=float,
+        default=60.0,
+        help="How often to check laptop battery level",
+    )
+    parser.add_argument(
+        "--no-battery-monitor",
+        action="store_true",
+        help="Disable the low-battery phone alert monitor",
+    )
     args = parser.parse_args()
 
     config = load_config(args.config)
@@ -547,6 +586,14 @@ def main():
         load_dotenv()
         notif_cfg = TotpNotificationConfig.from_env()
         notifier = TotpNotifier(notif_cfg)
+        battery_monitor = None
+        if not args.no_battery_monitor and notifier.configured_channels():
+            battery_monitor = BatteryMonitor(
+                notifier=notifier,
+                threshold=args.battery_alert_percent,
+                poll_seconds=args.battery_poll_seconds,
+            )
+            battery_monitor.start()
         totp_event = threading.Event()
         wait_remote = args.wait_for_totp or (
             os.getenv("TOTP_WAIT_REMOTE", "").strip().lower() in {"1", "true", "yes", "on"}
@@ -730,25 +777,68 @@ def main():
         feed_holder["feed"] = feed
         if not feed.start():
             print("Failed to start Angel WebSocket feed.")
+            if battery_monitor:
+                battery_monitor.stop()
             return
+        watchdog = FeedWatchdog(
+            stall_seconds=args.feed_stall_seconds,
+            cooldown_seconds=args.feed_restart_cooldown,
+        )
+        last_feed_restart_at = 0.0
+        last_status_print_at = 0.0
         print(f"Live NIFTY F&O Paper Trading ({','.join(timeframes)}) running ({len(engines)} engines). Press Ctrl+C to exit.")
         try:
             while True:
+                now = time.time()
                 if args.exit_after_close and datetime.now().strftime("%H:%M") >= "15:35":
                     print(f"[{datetime.now().strftime('%H:%M:%S')}] Market closed (>= 15:35); shutting down cleanly.")
                     break
-                time.sleep(60)
-                top = StrategyFactory.build_leaderboard(engines)[:5]
-                if top:
-                    best = top[0]
+                if watchdog.needs_restart(
+                    now=now,
+                    last_tick_at=feed.last_tick_at,
+                    is_running=feed.is_running,
+                    market_open=_is_live_market_window(),
+                    last_restart_at=last_feed_restart_at,
+                ):
+                    last_feed_restart_at = now
+                    silent_for = now - feed.last_tick_at if feed.last_tick_at else 0.0
                     print(
-                        f"[{datetime.now().strftime('%H:%M:%S')}] Spot={next(iter(engines.values())).last_spot:.2f} | "
-                        f"Top={best['strategy_key']} PnL=Rs {best['total_pnl']:,.2f} ({best['return_pct']}%)"
+                        f"[{datetime.now().strftime('%H:%M:%S')}] Feed stalled "
+                        f"(running={feed.is_running}, silent={silent_for:.0f}s); restarting WebSocket..."
                     )
+                    try:
+                        if notifier.configured_channels():
+                            notifier.send_alert(
+                                title="NIFTY F&O feed stalled - reconnecting",
+                                message=(
+                                    f"No live ticks for {silent_for:.0f}s on the NIFTY F&O feed. "
+                                    "The engine is restarting the WebSocket connection automatically."
+                                ),
+                            )
+                    except Exception:
+                        pass
+                    ok = feed.restart()
+                    print(
+                        f"[{datetime.now().strftime('%H:%M:%S')}] Feed restart "
+                        f"#{feed.restart_count} {'succeeded' if ok else 'failed'}; "
+                        f"waiting for ticks..."
+                    )
+                if now - last_status_print_at >= 60:
+                    last_status_print_at = now
+                    top = StrategyFactory.build_leaderboard(engines)[:5]
+                    if top:
+                        best = top[0]
+                        print(
+                            f"[{datetime.now().strftime('%H:%M:%S')}] Spot={next(iter(engines.values())).last_spot:.2f} | "
+                            f"Top={best['strategy_key']} PnL=Rs {best['total_pnl']:,.2f} ({best['return_pct']}%)"
+                        )
+                time.sleep(15)
         except KeyboardInterrupt:
             pass
         finally:
             feed.stop()
+            if battery_monitor:
+                battery_monitor.stop()
             if not args.keep_open_on_exit:
                 for eng in engines.values():
                     eng.square_off_all("SHUTDOWN_SQUAREOFF")

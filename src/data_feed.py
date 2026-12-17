@@ -229,6 +229,9 @@ class AngelNiftyWebSocketFeed:
         self.ws: Optional[SmartWebSocketV2] = None
         self.thread: Optional[threading.Thread] = None
         self.is_running = False
+        self.last_tick_at: float = 0.0
+        self.restart_count: int = 0
+        self._lifecycle_lock = threading.Lock()
 
     def _filter_nifty_fno_tokens(self, tokens: List[str]) -> List[str]:
         if not self.universe.by_token:
@@ -265,6 +268,7 @@ class AngelNiftyWebSocketFeed:
         ltp = float(raw_ltp) / 100.0 if raw_ltp else 0.0
         if ltp <= 0:
             return
+        self.last_tick_at = time.time()
 
         if token == NIFTY_SPOT_TOKEN:
             if self.on_spot_tick:
@@ -296,24 +300,43 @@ class AngelNiftyWebSocketFeed:
         self.is_running = False
 
     def start(self) -> bool:
-        self.ws = self.angel_client.create_websocket()
-        if not self.ws:
-            return False
-        self.ws.on_open = self._on_open
-        self.ws.on_data = self._on_data
-        self.ws.on_error = self._on_error
-        self.ws.on_close = self._on_close
-        self.is_running = True
-        self.thread = threading.Thread(target=self.ws.connect, daemon=True)
-        self.thread.start()
-        return True
+        with self._lifecycle_lock:
+            self.ws = self.angel_client.create_websocket()
+            if not self.ws:
+                return False
+            self.ws.on_open = self._on_open
+            self.ws.on_data = self._on_data
+            self.ws.on_error = self._on_error
+            self.ws.on_close = self._on_close
+            self.is_running = True
+            self.last_tick_at = time.time()
+            self.thread = threading.Thread(target=self.ws.connect, daemon=True)
+            self.thread.start()
+            return True
 
     def stop(self) -> None:
-        self.is_running = False
-        if self.ws:
-            try:
-                self.ws.close_connection()
-            except Exception:
-                pass
-        if self.thread:
-            self.thread.join(timeout=2)
+        with self._lifecycle_lock:
+            self.is_running = False
+            if self.ws:
+                try:
+                    self.ws.close_connection()
+                except Exception:
+                    pass
+            if self.thread:
+                self.thread.join(timeout=2)
+
+    def restart(self) -> bool:
+        """Tear down the stalled WebSocket and open a fresh connection."""
+        with self._lifecycle_lock:
+            self.is_running = False
+            if self.ws:
+                try:
+                    self.ws.close_connection()
+                except Exception:
+                    pass
+            old_thread = self.thread
+        if old_thread and old_thread.is_alive():
+            old_thread.join(timeout=2)
+        time.sleep(0.5)
+        self.restart_count += 1
+        return self.start()

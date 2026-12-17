@@ -101,7 +101,7 @@ def test_hedged_buy_rejects_inverted_spread_and_enforces_margin_floor():
             bias="BULLISH",
             execution_mode=ExecutionMode.HEDGED_OPTION_BUY,
             spot_price=25500.0,
-            current_dt=None,
+            current_dt=datetime(2026, 12, 10, 10, 0),
         )
 
 
