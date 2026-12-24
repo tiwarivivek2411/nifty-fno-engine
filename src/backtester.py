@@ -206,15 +206,32 @@ class NiftyFNOBacktester:
         for eng in engines.values():
             engines_by_tf.setdefault(eng.timeframe, []).append(eng)
 
+        src_ts = pd.to_datetime(df["timestamp"]).sort_values()
+
         for tf, tf_df in tf_dfs.items():
             tf_engines = engines_by_tf.get(tf, [])
             if not tf_engines or tf_df.empty:
                 continue
 
+            _, b_secs, _ = parse_timeframe(tf)
+            close_ts_map: Dict[str, str] = {}
+            if b_secs > 60 and not src_ts.empty:
+                max_ts = (
+                    pd.Series(src_ts.values, index=src_ts.values)
+                    .resample(f"{b_secs}s", label="left", closed="left")
+                    .max()
+                    .dropna()
+                )
+                for b_start, b_end in max_ts.items():
+                    k_start = str(b_start)[:19].replace("T", " ")
+                    k_end = str(b_end)[:19].replace("T", " ")
+                    close_ts_map[k_start] = k_end
+
             candles: List[dict] = []
             bar_quotes_list: List[Optional[Dict[str, float]]] = []
             for _, row in tf_df.iterrows():
-                ts_str = str(row["timestamp"])[:19].replace("T", " ")
+                raw_ts = str(row["timestamp"])[:19].replace("T", " ")
+                ts_str = close_ts_map.get(raw_ts, raw_ts)
                 candles.append(
                     {
                         "timestamp": ts_str,
