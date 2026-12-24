@@ -3,7 +3,7 @@
   "account": {
     "starting_balance": 100000.0,
     "plain_buy_max_pct": 0.25,
-    "hedged_trade_max_pct": 0.40,
+    "hedged_trade_max_pct": 1.0,
     "global_capital_pool": false,
     "ledger_root": "data/paper_trades/matrix_orderflow_1L",
     "default_algos": [

@@ -155,18 +155,20 @@ def estimate_hedged_buy_capital(
     long_price: float,
     short_price: float,
     qty: int,
+    min_margin_per_lot: float = 40000.0,
 ) -> Dict[str, float]:
     """
     Debit Spread (Bull Call Spread / Bear Put Spread):
     Long leg is bought FIRST, short OTM leg is sold SECOND.
-    Capital required = net debit paid + minor residual margin buffer.
+    Capital required enforces a realistic India NSE broker margin floor
+    (default Rs 40,000/lot) so compounding scales naturally at capital / 40k.
     """
     spread_width = abs(short_strike - long_strike)
     net_debit_per_unit = max(0.05, long_price - short_price)
     net_debit = net_debit_per_unit * qty
     residual_buffer = net_debit * 0.05
-    # Realistic margin floor so near-zero debit spreads cannot explode lot sizing
-    min_spread_margin = max(spread_width * qty * 0.05, long_price * qty * 0.25)
+    # Realistic NSE broker margin floor (~Rs 40,000 per lot)
+    min_spread_margin = max(spread_width * qty * 0.05, long_price * qty * 0.25, float(min_margin_per_lot))
     total_capital = round(max(net_debit + residual_buffer, min_spread_margin), 2)
     max_profit = round(max(0.0, spread_width - net_debit_per_unit) * qty, 2)
     return {
