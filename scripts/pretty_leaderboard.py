@@ -161,6 +161,7 @@ class SnapshotStore:
                     "timeframe": state.get("timeframe"),
                     "dte_mode": state.get("dte_mode"),
                     "strike_offset": state.get("strike_offset"),
+                    "starting_balance": starting,
                     "total_pnl": total,
                     "return_pct": round((total / starting) * 100.0, 2),
                     "closed_trades": _safe_int(state.get("closed_trades_count")),
@@ -194,8 +195,45 @@ class SnapshotStore:
                 for r in top
             },
         }
+        extra_rows: List[dict] = []
+        extra_dir = os.path.join(os.path.dirname(self.matrix_dir), "matrix_orderflow_1L")
+        if os.path.isdir(extra_dir):
+            try:
+                for entry in os.scandir(extra_dir):
+                    if not entry.name.endswith("_state.json"):
+                        continue
+                    stat = entry.stat()
+                    st = self._read_state(entry.path, stat.st_mtime_ns, stat.st_size)
+                    if not st:
+                        continue
+                    r_pnl = _safe_float(st.get("realized_pnl"))
+                    u_pnl = _safe_float(st.get("unrealized_pnl"))
+                    tot = r_pnl + u_pnl
+                    sb = _safe_float(st.get("starting_balance")) or 100_000.0
+                    extra_rows.append(
+                        {
+                            "strategy_key": entry.name[: -len("_state.json")],
+                            "algo": st.get("algo"),
+                            "execution_mode": st.get("execution_mode"),
+                            "sl_tp_preset": st.get("sl_tp_preset"),
+                            "timeframe": st.get("timeframe"),
+                            "dte_mode": st.get("dte_mode"),
+                            "strike_offset": st.get("strike_offset"),
+                            "starting_balance": sb,
+                            "total_pnl": tot,
+                            "return_pct": round((tot / sb) * 100.0, 2),
+                            "closed_trades": _safe_int(st.get("closed_trades_count")),
+                            "win_rate_pct": _safe_float(st.get("win_rate_pct")),
+                            "open_positions": _safe_int(st.get("open_positions_count")),
+                            "last_timestamp": st.get("last_timestamp"),
+                        }
+                    )
+            except OSError:
+                pass
+
         with self._lock:
             self._all_rows = list(rows)
+            self._extra_rows = extra_rows
             self._top = top
             self._engines = engines
             self._updated_at = snapshot["updated_at"]
@@ -204,7 +242,7 @@ class SnapshotStore:
 
     def filtered_snapshot(self, algo_only: bool = False, capital_target: Optional[float] = None) -> dict:
         with self._lock:
-            pool = list(getattr(self, "_all_rows", []))
+            pool = list(getattr(self, "_all_rows", [])) + list(getattr(self, "_extra_rows", []))
             updated_at = self._updated_at
         if algo_only:
             pool = [
@@ -216,7 +254,7 @@ class SnapshotStore:
                 r for r in pool
                 if abs(_safe_float(r.get("starting_balance")) - capital_target) < 1.0
             ]
-        ranked = dedupe_and_rank(pool, limit=self.limit)
+        ranked = dedupe_and_rank(pool, limit=self.limit, per_algo=False)
         for row in ranked:
             self._attach_daily(row)
         return {
@@ -307,6 +345,7 @@ class Handler(BaseHTTPRequestHandler):
                 refresh_seconds=self.refresh_seconds,
                 limit=self.limit,
                 title="NIFTY F&O — Orderflow Leaderboard",
+                per_algo=False,
             )
             self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
         elif path == "/leaderboard/1lakh":
@@ -315,6 +354,7 @@ class Handler(BaseHTTPRequestHandler):
                 refresh_seconds=self.refresh_seconds,
                 limit=self.limit,
                 title="NIFTY F&O — 1-Lakh Capital Leaderboard",
+                per_algo=False,
             )
             self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
         elif path == "/trades":

@@ -80,7 +80,13 @@ def dedupe_and_rank(rows: Iterable[dict], limit: int = 20, per_algo: bool = True
     return out
 
 
-def render_leaderboard_html(api_url: str, refresh_seconds: int = 60, limit: int = 20, title: str = "Live Algo Leaderboard") -> str:
+def render_leaderboard_html(
+    api_url: str,
+    refresh_seconds: int = 60,
+    limit: int = 20,
+    title: str = "Live Algo Leaderboard",
+    per_algo: bool = True,
+) -> str:
     """Return the self-contained dashboard HTML.
 
     ``api_url`` may return either the raw ``{"leaderboard": [...]}`` payload or
@@ -91,6 +97,7 @@ def render_leaderboard_html(api_url: str, refresh_seconds: int = 60, limit: int 
         .replace("__REFRESH_SECONDS__", str(int(refresh_seconds)))
         .replace("__LIMIT__", str(int(limit)))
         .replace("__TITLE__", title)
+        .replace("__PER_ALGO__", "true" if per_algo else "false")
     )
 
 
@@ -257,6 +264,7 @@ _TEMPLATE = r"""<!doctype html>
 const API_URL = "__API_URL__";
 const REFRESH_SECONDS = __REFRESH_SECONDS__;
 const LIMIT = __LIMIT__;
+const PER_ALGO = __PER_ALGO__;
 const HIST_KEY = "nifty-lb-history-v1";
 const SORT_KEY = "nifty-lb-sort-v1";
 const MAX_POINTS = 240;
@@ -328,7 +336,9 @@ function dateLabel(iso) {
 function normalize(rows) {
   const picked = new Map();
   for (const r of rows || []) {
-    const algoKey = String(r.algo ?? "?");
+    const algoKey = PER_ALGO
+      ? String(r.algo ?? "?")
+      : [r.algo, r.execution_mode, r.sl_tp_preset, r.timeframe, r.strike_offset].join("__");
     const pnl = r.total_pnl !== undefined ? num(r.total_pnl) : num(r.realized_pnl) + num(r.unrealized_pnl);
     const prev = picked.get(algoKey);
     if (!prev || pnl > prev.pnl) {

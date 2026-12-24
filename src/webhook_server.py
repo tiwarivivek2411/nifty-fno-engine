@@ -450,7 +450,8 @@ def create_webhook_app(
         # can display (its top-N, one per algorithm): reading 20 small ledgers
         # per request is cheap, reading all 10k would not be.
         try:
-            top_keys = {r.get("strategy_key") for r in dedupe_and_rank(rows, limit=20)}
+            per_algo = not bool(algo_filter or cap_filter)
+            top_keys = {r.get("strategy_key") for r in dedupe_and_rank(rows, limit=20, per_algo=per_algo)}
             for row in rows:
                 key = row.get("strategy_key")
                 engine = engines.get(key) if key in top_keys else None
@@ -485,6 +486,7 @@ def create_webhook_app(
                 refresh_seconds=60,
                 limit=20,
                 title="NIFTY F&O — Orderflow Leaderboard",
+                per_algo=False,
             ),
             mimetype="text/html",
         )
@@ -498,6 +500,7 @@ def create_webhook_app(
                 refresh_seconds=60,
                 limit=20,
                 title="NIFTY F&O — 1-Lakh Capital Leaderboard",
+                per_algo=False,
             ),
             mimetype="text/html",
         )
