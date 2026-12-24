@@ -173,6 +173,7 @@ class StrategyFactory:
         starting_bal = float(config.get("account", {}).get("starting_balance", 1_000_000.0))
         ledger_root = str(config.get("account", {}).get("ledger_root") or ledger_root)
         share_pool = bool(config.get("account", {}).get("share_algo_capital_pool", True))
+        global_pool = bool(config.get("account", {}).get("global_capital_pool", False))
         capital_pool = AlgoCapitalPool(starting_bal) if share_pool else None
 
         for off in offsets:
@@ -214,7 +215,7 @@ class StrategyFactory:
                                     dte_mode=dte,
                                     use_broker_margin=use_broker_margin,
                                     capital_pool=capital_pool,
-                                    algo_key=a,
+                                    algo_key="__GLOBAL__" if global_pool else a,
                                 )
         return engines
 

@@ -4,6 +4,21 @@
     "starting_balance": 100000.0,
     "plain_buy_max_pct": 0.25,
     "hedged_trade_max_pct": 0.40,
-    "ledger_root": "data/paper_trades/matrix_orderflow_1L"
+    "global_capital_pool": true,
+    "ledger_root": "data/paper_trades/matrix_orderflow_1L",
+    "default_algos": [
+      "cvd_divergence",
+      "orderbook_imbalance",
+      "delta_surge",
+      "oi_flow",
+      "vwap_intraday",
+      "atr_breakout",
+      "parabolic_sar",
+      "rsi_momentum",
+      "stochastic",
+      "williams_r",
+      "adx_trend",
+      "macd_trend"
+    ]
   }
 }

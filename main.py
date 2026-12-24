@@ -169,7 +169,11 @@ def _split_csv_arg(val: str, all_items: list) -> list:
 
 
 def build_engines_from_args(args, config: dict, angel_client=None, universe=None) -> Dict:
-    algos = _split_csv_arg(args.algo, StrategyFactory.list_algorithms())
+    default_algos = config.get("account", {}).get("default_algos")
+    if str(args.algo or "").strip().lower() == "top_and_orderflow" and default_algos:
+        algos = [a for a in default_algos if a in StrategyFactory.list_algorithms()]
+    else:
+        algos = _split_csv_arg(args.algo, StrategyFactory.list_algorithms())
     modes = _split_csv_arg(args.exec_mode, StrategyFactory.list_execution_modes())
     presets = _split_csv_arg(args.sl_tp, StrategyFactory.list_sl_tp_presets(config))
     raw_interval = args.interval or config.get("webhook", {}).get("interval", "ONE_MINUTE")
