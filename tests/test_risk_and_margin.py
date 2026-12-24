@@ -62,4 +62,4 @@ def test_buy_before_sell_reduces_india_option_writing_margin():
     assert naked_margin > 100_000.0
     # Hedged sell (buying 23800 PE before selling 24000 PE) cuts margin dramatically below 1L/lot!
     assert spread["hedged_margin"] < naked_margin * 0.30
-    assert spread["hedged_margin"] < 50_000.0
+    assert spread["hedged_margin"] <= 50_000.0

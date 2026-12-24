@@ -126,19 +126,19 @@ def estimate_hedged_sell_margin(
     short_price: float,
     long_price: float,
     qty: int,
+    min_margin_per_lot: float = 50000.0,
 ) -> Dict[str, float]:
     """
     In India (NSE/SEBI), buying a protective OTM option BEFORE selling an option
-    caps max loss to the strike spread width and cuts margin dramatically from ~1.5L-2.4L/lot
-    down to max_loss + small residual (~18k-35k/lot for a 200-pt spread).
+    caps max loss to the strike spread width and enforces a realistic Rs 50,000/lot floor.
     """
     spread_width = abs(short_strike - long_strike)
     net_credit_per_unit = max(0.0, short_price - long_price)
     max_loss = max(0.0, spread_width - net_credit_per_unit) * qty
     long_hedge_cost = long_price * qty
-    # Residual NSE ELM/slippage buffer (~3% of spread notional)
+    # Residual NSE ELM/slippage buffer (~5% of spread notional) + Rs 50,000/lot floor
     residual_buffer = spread_width * qty * 0.05
-    hedged_margin = round(max(max_loss + residual_buffer, long_hedge_cost + residual_buffer), 2)
+    hedged_margin = round(max(max_loss + residual_buffer, long_hedge_cost + residual_buffer, float(min_margin_per_lot)), 2)
     max_profit = round(net_credit_per_unit * qty, 2)
     return {
         "hedged_margin": hedged_margin,
