@@ -107,13 +107,19 @@ def resample_ohlc_dataframe(df: pd.DataFrame, timeframe: str) -> pd.DataFrame:
 class NiftyTickToCandleAggregator:
     """Aggregates NIFTY spot ticks into fixed-interval OHLC candles (30s, 1m, 3m, 5m, 15m, ...)."""
 
-    def __init__(self, interval: str = "FIVE_MINUTE", on_candle: Optional[Callable[[dict], None]] = None):
+    def __init__(
+        self,
+        interval: str = "FIVE_MINUTE",
+        on_candle: Optional[Callable[[dict], None]] = None,
+        orderflow_provider: Optional[Callable[[], dict]] = None,
+    ):
         canon, bucket_secs, _ = parse_timeframe(interval)
         self.interval = interval
         self.timeframe = canon
         self.bucket_seconds = bucket_secs
         self.bucket_minutes = max(1, bucket_secs // 60)
         self.on_candle = on_candle
+        self.orderflow_provider = orderflow_provider
         self.current_bucket: Optional[datetime] = None
         self.current_candle: Optional[dict] = None
 
@@ -147,6 +153,9 @@ class NiftyTickToCandleAggregator:
             }
         elif bucket > self.current_bucket:
             completed = dict(self.current_candle)
+            if self.orderflow_provider:
+                of_snap = self.orderflow_provider() or {}
+                completed.update(of_snap)
             if self.on_candle:
                 self.on_candle(completed)
             self.current_bucket = bucket
@@ -219,6 +228,8 @@ class AngelNiftyWebSocketFeed:
         on_spot_tick: Optional[Callable[[float, dict], None]] = None,
         on_fno_tick: Optional[Callable[[str, float, dict], None]] = None,
         webhook_dispatcher: Optional[WebhookDispatcher] = None,
+        orderflow_tracker=None,
+        fno_mode: int = SmartWebSocketV2.QUOTE,
     ):
         self.angel_client = angel_client
         self.universe = universe
@@ -226,6 +237,8 @@ class AngelNiftyWebSocketFeed:
         self.on_spot_tick = on_spot_tick
         self.on_fno_tick = on_fno_tick
         self.webhook_dispatcher = webhook_dispatcher
+        self.orderflow_tracker = orderflow_tracker
+        self.fno_mode = fno_mode
         self.ws: Optional[SmartWebSocketV2] = None
         self.thread: Optional[threading.Thread] = None
         self.is_running = False
@@ -252,15 +265,22 @@ class AngelNiftyWebSocketFeed:
         if self.ws and self.is_running:
             self.ws.subscribe(
                 "niftydyn01",
-                SmartWebSocketV2.LTP_MODE,
+                self.fno_mode,
                 [{"exchangeType": SmartWebSocketV2.NSE_FO, "tokens": new_tokens}],
             )
 
     def _on_open(self, wsapp) -> None:
-        token_list = [{"exchangeType": SmartWebSocketV2.NSE_CM, "tokens": [NIFTY_SPOT_TOKEN]}]
+        self.ws.subscribe(
+            "niftyfno01",
+            SmartWebSocketV2.LTP_MODE,
+            [{"exchangeType": SmartWebSocketV2.NSE_CM, "tokens": [NIFTY_SPOT_TOKEN]}],
+        )
         if self.fno_tokens:
-            token_list.append({"exchangeType": SmartWebSocketV2.NSE_FO, "tokens": self.fno_tokens})
-        self.ws.subscribe("niftyfno01", SmartWebSocketV2.LTP_MODE, token_list)
+            self.ws.subscribe(
+                "niftyfno02",
+                self.fno_mode,
+                [{"exchangeType": SmartWebSocketV2.NSE_FO, "tokens": self.fno_tokens}],
+            )
 
     def _on_data(self, wsapp, data: dict) -> None:
         token = str(data.get("token", "")).strip()
@@ -280,6 +300,17 @@ class AngelNiftyWebSocketFeed:
                 )
         elif token in self.universe.by_token:
             contract = self.universe.by_token[token]
+            if self.orderflow_tracker is not None:
+                self.orderflow_tracker.on_tick(
+                    token=token,
+                    option_type=contract.option_type,
+                    ltp=ltp,
+                    last_traded_qty=float(data.get("last_traded_quantity", 0) or 0),
+                    cum_volume=float(data.get("volume_trade_for_the_day", 0) or 0),
+                    buy_qty=float(data.get("total_buy_quantity", 0) or 0),
+                    sell_qty=float(data.get("total_sell_quantity", 0) or 0),
+                    open_interest=float(data.get("open_interest", 0) or 0),
+                )
             if self.on_fno_tick:
                 self.on_fno_tick(contract.symbol, ltp, data)
             if self.webhook_dispatcher:

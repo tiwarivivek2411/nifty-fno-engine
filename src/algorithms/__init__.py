@@ -19,6 +19,10 @@ from .parabolic_sar import ParabolicSARAlgo
 from .price_action import PriceActionAlgo
 from .ichimoku import IchimokuAlgo
 from .williams_r import WilliamsRAlgo
+from .cvd_divergence import CVDDivergenceAlgo
+from .orderbook_imbalance import OrderbookImbalanceAlgo
+from .delta_surge import DeltaSurgeAlgo
+from .oi_flow import OIFlowAlgo
 
 ALGO_REGISTRY = {
     "supertrend": SupertrendAlgo,
@@ -41,6 +45,10 @@ ALGO_REGISTRY = {
     "price_action": PriceActionAlgo,
     "ichimoku": IchimokuAlgo,
     "williams_r": WilliamsRAlgo,
+    "cvd_divergence": CVDDivergenceAlgo,
+    "orderbook_imbalance": OrderbookImbalanceAlgo,
+    "delta_surge": DeltaSurgeAlgo,
+    "oi_flow": OIFlowAlgo,
 }
 
 __all__ = [
@@ -66,4 +74,8 @@ __all__ = [
     "PriceActionAlgo",
     "IchimokuAlgo",
     "WilliamsRAlgo",
+    "CVDDivergenceAlgo",
+    "OrderbookImbalanceAlgo",
+    "DeltaSurgeAlgo",
+    "OIFlowAlgo",
 ]

@@ -1,0 +1,95 @@
+from datetime import datetime
+
+from src.algorithms import (
+    CVDDivergenceAlgo,
+    DeltaSurgeAlgo,
+    OIFlowAlgo,
+    OrderbookImbalanceAlgo,
+)
+from src.data_feed import NiftyTickToCandleAggregator
+from src.orderflow import OrderflowTracker
+
+
+def test_orderflow_tracker_multi_channel_directional_bias():
+    tracker = OrderflowTracker()
+    tracker.register_channel("1m")
+    tracker.register_channel("5m")
+
+    # Initial baseline ticks
+    tracker.on_tick("101", "CE", ltp=100.0, cum_volume=1000, buy_qty=500, sell_qty=300, open_interest=10000)
+    tracker.on_tick("102", "PE", ltp=100.0, cum_volume=1000, buy_qty=300, sell_qty=500, open_interest=10000)
+
+    # Bullish move: CE price & volume uptick + PE OI buildup (put writing)
+    tracker.on_tick("101", "CE", ltp=105.0, last_traded_qty=150, cum_volume=1150, buy_qty=900, sell_qty=200, open_interest=9800)
+    tracker.on_tick("102", "PE", ltp=96.0, last_traded_qty=120, cum_volume=1120, buy_qty=200, sell_qty=800, open_interest=10500)
+
+    snap_1m = tracker.snapshot_and_reset("1m")
+    assert snap_1m["delta"] > 0
+    assert snap_1m["imbalance"] > 0
+    assert snap_1m["oi_delta"] > 0
+
+    # 1m reset shouldn't wipe 5m channel
+    snap_5m = tracker.snapshot_and_reset("5m")
+    assert snap_5m["delta"] == snap_1m["delta"]
+    assert tracker.snapshot_and_reset("1m")["delta"] == 0.0
+
+
+def test_candle_aggregator_attaches_orderflow_snapshot():
+    tracker = OrderflowTracker()
+    tracker.register_channel("1m")
+    tracker.on_tick("101", "CE", ltp=100.0, cum_volume=500, buy_qty=400, sell_qty=200)
+    tracker.on_tick("101", "CE", ltp=104.0, last_traded_qty=75, cum_volume=575, buy_qty=800, sell_qty=200)
+
+    completed = []
+    agg = NiftyTickToCandleAggregator(
+        interval="1m",
+        on_candle=completed.append,
+        orderflow_provider=lambda: tracker.snapshot_and_reset("1m"),
+    )
+    agg.process_tick(25000.0, ts=datetime(2026, 12, 24, 10, 0, 10))
+    agg.process_tick(25015.0, ts=datetime(2026, 12, 24, 10, 1, 0))
+
+    assert len(completed) == 1
+    assert completed[0]["delta"] > 0
+    assert completed[0]["imbalance"] > 0
+
+
+def _feed_series(algo, count: int, bullish: bool = True):
+    price = 25000.0
+    for i in range(count):
+        step = 12.0 if bullish else -12.0
+        # Give realistic variance before a final strong surge on the last bar
+        delta = (200.0 + (i % 5) * 30.0) if bullish else -(200.0 + (i % 5) * 30.0)
+        if i == count - 1:
+            delta *= 6.0
+        imb = 0.65 if bullish else -0.65
+        oi_d = 500.0 if bullish else -500.0
+        o = price
+        c = price + step
+        h = max(o, c) + 4.0
+        l = min(o, c) - 4.0
+        algo.on_data(
+            {
+                "timestamp": f"2026-12-24 10:{i:02d}:00",
+                "open": o,
+                "high": h,
+                "low": l,
+                "close": c,
+                "volume": 1000.0,
+                "delta": delta,
+                "imbalance": imb,
+                "oi_delta": oi_d,
+            }
+        )
+        price = c
+
+
+def test_orderflow_algorithms_directional_signals():
+    for cls in (CVDDivergenceAlgo, OrderbookImbalanceAlgo, DeltaSurgeAlgo, OIFlowAlgo):
+        bull = cls()
+        _feed_series(bull, 25, bullish=True)
+        assert bull.generate_bias() == "BULLISH", f"{cls.__name__} expected BULLISH"
+
+        bear = cls()
+        _feed_series(bear, 25, bullish=False)
+        assert bear.generate_bias() == "BEARISH", f"{cls.__name__} expected BEARISH"

@@ -24,6 +24,9 @@ class BaseAlgorithm(ABC):
             if col in row:
                 row[col] = float(row[col])
         row["volume"] = float(row.get("volume", 0.0) or 0.0)
+        for of_col in ("delta", "buy_qty", "sell_qty", "imbalance", "oi_delta"):
+            if of_col in row and row[of_col] is not None:
+                row[of_col] = float(row[of_col])
 
         new_row = pd.DataFrame([row])
         if self.data_buffer.empty:

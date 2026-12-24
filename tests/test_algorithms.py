@@ -26,8 +26,8 @@ def _make_candles(prices, base_vol=1000.0):
     return candles
 
 
-def test_all_20_algorithms_registered_and_safe_on_edge_cases():
-    assert len(ALGO_REGISTRY) == 20
+def test_all_24_algorithms_registered_and_safe_on_edge_cases():
+    assert len(ALGO_REGISTRY) == 24
 
     # 1. Insufficient data -> must return HOLD without error
     for name, cls in ALGO_REGISTRY.items():

@@ -27,6 +27,7 @@ from src.option_pricing import (
     estimate_hedged_sell_margin,
     estimate_naked_sell_margin,
 )
+from src.orderflow import OrderflowTracker
 from src.strategy_factory import StrategyFactory
 from src.totp_notifier import TotpNotificationConfig, TotpNotifier, wait_for_remote_totp
 from src.webhook_server import create_webhook_app
@@ -713,8 +714,11 @@ def main():
         for eng in engines.values():
             engines_by_tf.setdefault(getattr(eng, "timeframe", timeframes[0]), []).append(eng)
 
+        orderflow_tracker = OrderflowTracker()
         aggregators = []
         for tf, tf_engines in engines_by_tf.items():
+            orderflow_tracker.register_channel(tf)
+
             def _make_candle_cb(target_engines):
                 def on_completed_candle(candle: dict):
                     tokens_to_watch = []
@@ -728,7 +732,11 @@ def main():
                     _subscribe_chain_around_spot(float(candle.get("close", 0.0)))
                 return on_completed_candle
             aggregators.append(
-                NiftyTickToCandleAggregator(interval=tf, on_candle=_make_candle_cb(tf_engines))
+                NiftyTickToCandleAggregator(
+                    interval=tf,
+                    on_candle=_make_candle_cb(tf_engines),
+                    orderflow_provider=lambda ch=tf: orderflow_tracker.snapshot_and_reset(ch),
+                )
             )
 
         def on_spot_tick(ltp: float, raw: dict):
@@ -773,6 +781,7 @@ def main():
             on_spot_tick=on_spot_tick,
             on_fno_tick=on_fno_tick,
             webhook_dispatcher=dispatcher,
+            orderflow_tracker=orderflow_tracker,
         )
         feed_holder["feed"] = feed
         if not feed.start():

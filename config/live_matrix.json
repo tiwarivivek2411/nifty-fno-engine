@@ -53,6 +53,10 @@
     "parabolic_sar",
     "price_action",
     "ichimoku",
-    "williams_r"
+    "williams_r",
+    "cvd_divergence",
+    "orderbook_imbalance",
+    "delta_surge",
+    "oi_flow"
   ]
 }

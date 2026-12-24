@@ -103,7 +103,17 @@ def test_angel_websocket_feed_nifty_only_and_webhook_relay():
     assert feed.fno_tokens == ["44001"]
     feed.ws = mock_ws
     feed._on_open(mock_ws)
-    mock_ws.subscribe.assert_called_once()
+    assert mock_ws.subscribe.call_count == 2
+    assert mock_ws.subscribe.call_args_list[0].args == (
+        "niftyfno01",
+        1,
+        [{"exchangeType": 1, "tokens": [NIFTY_SPOT_TOKEN]}],
+    )
+    assert mock_ws.subscribe.call_args_list[1].args == (
+        "niftyfno02",
+        2,
+        [{"exchangeType": 2, "tokens": ["44001"]}],
+    )
 
     # Spot tick (paise -> INR)
     feed._on_data(mock_ws, {"token": NIFTY_SPOT_TOKEN, "last_traded_price": 2401550})
