@@ -174,24 +174,27 @@ def test_algo_capital_pool_caps_total_open_margin():
     assert s3["lots"] == 1
 
 
-def test_global_1lakh_pool_shared_across_all_algos():
+def test_per_algo_1lakh_pool_in_orderflow_1lakh_config():
     from main import load_config
     from src.strategy_factory import StrategyFactory
 
     cfg = load_config("config/orderflow_1lakh.json")
-    assert cfg["account"]["global_capital_pool"] is True
+    assert cfg["account"]["global_capital_pool"] is False
     engines = StrategyFactory.generate_matrix(
         config=cfg,
         algo_names=["cvd_divergence", "vwap_intraday"],
         execution_modes=["PLAIN_OPTION_BUY"],
         sl_tp_presets=["FIXED_15X"],
-        timeframes=["5m"],
+        timeframes=["5m", "15m"],
         restore_state=False,
     )
-    e1 = engines["cvd_divergence__PLAIN_OPTION_BUY__FIXED_15X"]
-    e2 = engines["vwap_intraday__PLAIN_OPTION_BUY__FIXED_15X"]
-    assert e1.capital_pool is e2.capital_pool
-    assert e1.algo_key == "__GLOBAL__"
-    assert e2.algo_key == "__GLOBAL__"
-    e1.capital_pool.reserve("__GLOBAL__", "P1", 85_000.0)
-    assert e2.capital_pool.available_for("__GLOBAL__") == 15_000.0
+    e_cvd_5m = engines["cvd_divergence__PLAIN_OPTION_BUY__FIXED_15X__5m"]
+    e_cvd_15m = engines["cvd_divergence__PLAIN_OPTION_BUY__FIXED_15X__15m"]
+    e_vwap_5m = engines["vwap_intraday__PLAIN_OPTION_BUY__FIXED_15X__5m"]
+    assert e_cvd_5m.capital_pool is e_vwap_5m.capital_pool
+    assert e_cvd_5m.algo_key == "cvd_divergence"
+    assert e_cvd_15m.algo_key == "cvd_divergence"
+    assert e_vwap_5m.algo_key == "vwap_intraday"
+    e_cvd_5m.capital_pool.reserve("cvd_divergence", "P1", 85_000.0)
+    assert e_cvd_15m.capital_pool.available_for("cvd_divergence") == 15_000.0
+    assert e_vwap_5m.capital_pool.available_for("vwap_intraday") == 100_000.0
