@@ -18,7 +18,7 @@ from .models import (
 )
 from .nifty_universe import NiftyUniverse
 from .paper_ledger import PaperTradeLedger
-from .risk_manager import RiskManager
+from .risk_manager import AlgoCapitalPool, RiskManager
 from .sl_tp_engine import SLTPEvaluator, build_sl_tp_state
 
 
@@ -50,6 +50,8 @@ class PaperTradingEngine:
         timeframe: str = "1m",
         dte_mode: str = DTEMode.INCLUDE_0DTE.value,
         use_broker_margin: bool = True,
+        capital_pool: Optional[AlgoCapitalPool] = None,
+        algo_key: Optional[str] = None,
     ):
         self.algorithm = algorithm
         self.execution_mode = (
@@ -99,6 +101,8 @@ class PaperTradingEngine:
         )
 
         self.starting_balance = self.risk_manager.starting_balance
+        self.capital_pool = capital_pool
+        self.algo_key = (algo_key or algorithm.name).strip()
         self.realized_pnl = 0.0
         self.total_charges = 0.0
         self.closed_trades_count = 0
@@ -413,11 +417,15 @@ class PaperTradingEngine:
                     )
                     return None
 
+        effective_available = self.available_margin
+        if self.capital_pool is not None:
+            effective_available = min(effective_available, self.capital_pool.available_for(self.algo_key))
+
         sizing = self.risk_manager.calculate_lots(
             cost_or_margin_per_lot=spec["cost_per_lot"],
             execution_mode=self.execution_mode,
             account_value=self.account_value,
-            available_margin=self.available_margin,
+            available_margin=effective_available,
         )
         lots = int(sizing["lots"])
         if lots < 1:
@@ -467,6 +475,8 @@ class PaperTradingEngine:
             current_spot=spot_price,
         )
         self.open_positions.append(pos)
+        if self.capital_pool is not None:
+            self.capital_pool.reserve(self.algo_key, pos.position_id, margin_used)
         self.ledger.record_entry(pos, account_balance=self.account_value)
         return pos
 
@@ -492,6 +502,8 @@ class PaperTradingEngine:
         pos.unrealized_pnl = 0.0
 
         self.open_positions.remove(pos)
+        if self.capital_pool is not None:
+            self.capital_pool.release(self.algo_key, pos.position_id)
         self.closed_positions.append(pos)
         self.closed_trades_count += 1
         if net_pnl > 0:

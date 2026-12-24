@@ -149,3 +149,26 @@ def test_orderflow_and_1lakh_leaderboard_routes():
 
     assert client.get("/leaderboard/orderflow").status_code == 200
     assert client.get("/leaderboard/1lakh").status_code == 200
+
+
+def test_algo_capital_pool_caps_total_open_margin():
+    from src.models import ExecutionMode
+    from src.risk_manager import AlgoCapitalPool, RiskManager
+
+    pool = AlgoCapitalPool(1_000_000.0)
+    rm = RiskManager({"account": {"starting_balance": 1_000_000.0, "hedged_trade_max_pct": 0.60}})
+
+    # Trade 1 locks 6L -> fits inside 10L pool
+    s1 = rm.calculate_lots(600_000.0, ExecutionMode.HEDGED_OPTION_SELL, 1_000_000.0, pool.available_for("cvd_divergence"))
+    assert s1["lots"] == 1
+    pool.reserve("cvd_divergence", "POS-1", 600_000.0)
+    assert pool.available_for("cvd_divergence") == 400_000.0
+
+    # Trade 2 requiring 6L across same algo cannot open because only 4L remains
+    s2 = rm.calculate_lots(600_000.0, ExecutionMode.HEDGED_OPTION_SELL, 1_000_000.0, pool.available_for("cvd_divergence"))
+    assert s2["lots"] == 0
+
+    # Once POS-1 closes, 6L is released and a new 6L trade can open
+    pool.release("cvd_divergence", "POS-1")
+    s3 = rm.calculate_lots(600_000.0, ExecutionMode.HEDGED_OPTION_SELL, 1_000_000.0, pool.available_for("cvd_divergence"))
+    assert s3["lots"] == 1

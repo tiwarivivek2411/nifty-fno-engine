@@ -1,7 +1,39 @@
 import math
+import threading
 from typing import Dict
 
 from .models import ExecutionMode
+
+
+class AlgoCapitalPool:
+    """
+    Thread-safe capital cap shared across all engine variants of an algorithm.
+    Ensures one algorithm never locks more than `max_capital` across all
+    concurrently open trades.
+    """
+
+    def __init__(self, max_capital: float):
+        self.max_capital = max(0.0, float(max_capital))
+        self._lock = threading.RLock()
+        self._open_margins: Dict[str, Dict[str, float]] = {}
+
+    def used_for(self, algo_key: str) -> float:
+        with self._lock:
+            return round(sum(self._open_margins.get(algo_key, {}).values()), 2)
+
+    def available_for(self, algo_key: str) -> float:
+        with self._lock:
+            return round(max(0.0, self.max_capital - self.used_for(algo_key)), 2)
+
+    def reserve(self, algo_key: str, position_id: str, margin_used: float) -> None:
+        with self._lock:
+            self._open_margins.setdefault(algo_key, {})[position_id] = max(0.0, float(margin_used))
+
+    def release(self, algo_key: str, position_id: str) -> None:
+        with self._lock:
+            bucket = self._open_margins.get(algo_key)
+            if bucket is not None:
+                bucket.pop(position_id, None)
 
 
 class RiskManager:

@@ -8,6 +8,7 @@ from .models import DTEMode, ExecutionMode
 from .nifty_universe import NiftyUniverse
 from .execution_modes import QuoteProvider
 from .paper_ledger import PaperTradeLedger
+from .risk_manager import AlgoCapitalPool
 
 
 class StrategyFactory:
@@ -101,6 +102,8 @@ class StrategyFactory:
         timeframe: str = "1m",
         dte_mode: str = DTEMode.INCLUDE_0DTE.value,
         use_broker_margin: bool = True,
+        capital_pool: Optional[AlgoCapitalPool] = None,
+        algo_key: Optional[str] = None,
     ) -> PaperTradingEngine:
         if algo_name not in ALGO_REGISTRY:
             raise ValueError(f"Unknown algorithm {algo_name!r}. Available: {sorted(ALGO_REGISTRY.keys())}")
@@ -122,6 +125,8 @@ class StrategyFactory:
             timeframe=timeframe,
             dte_mode=dte_mode,
             use_broker_margin=use_broker_margin,
+            capital_pool=capital_pool,
+            algo_key=algo_key or algo_name,
         )
 
     @staticmethod
@@ -167,6 +172,8 @@ class StrategyFactory:
         )
         starting_bal = float(config.get("account", {}).get("starting_balance", 1_000_000.0))
         ledger_root = str(config.get("account", {}).get("ledger_root") or ledger_root)
+        share_pool = bool(config.get("account", {}).get("share_algo_capital_pool", True))
+        capital_pool = AlgoCapitalPool(starting_bal) if share_pool else None
 
         for off in offsets:
             for dte in dtes:
@@ -206,6 +213,8 @@ class StrategyFactory:
                                     timeframe=tf,
                                     dte_mode=dte,
                                     use_broker_margin=use_broker_margin,
+                                    capital_pool=capital_pool,
+                                    algo_key=a,
                                 )
         return engines
 
