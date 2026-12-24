@@ -28,6 +28,7 @@ from src.option_pricing import (
     estimate_naked_sell_margin,
 )
 from src.orderflow import OrderflowTracker
+from src.orderflow_alerts import OrderflowTelegramNotifier
 from src.strategy_factory import StrategyFactory
 from src.totp_notifier import TotpNotificationConfig, TotpNotifier, wait_for_remote_totp
 from src.webhook_server import create_webhook_app
@@ -715,15 +716,25 @@ def main():
             engines_by_tf.setdefault(getattr(eng, "timeframe", timeframes[0]), []).append(eng)
 
         orderflow_tracker = OrderflowTracker()
+        orderflow_notifier = OrderflowTelegramNotifier.from_env()
+        if orderflow_notifier.enabled:
+            print("Orderflow Telegram real-time signal alerts enabled.")
         aggregators = []
         for tf, tf_engines in engines_by_tf.items():
             orderflow_tracker.register_channel(tf)
 
-            def _make_candle_cb(target_engines):
+            def _make_candle_cb(target_engines, tf_name=tf):
                 def on_completed_candle(candle: dict):
                     tokens_to_watch = []
                     for eng in target_engines:
-                        eng.on_candle(candle)
+                        res = eng.on_candle(candle)
+                        if orderflow_notifier.enabled:
+                            orderflow_notifier.maybe_notify_from_candle_result(
+                                strategy_key=eng.strategy_key,
+                                timeframe=tf_name,
+                                candle=candle,
+                                result=res,
+                            )
                         for pos in eng.open_positions:
                             for leg in pos.legs:
                                 tokens_to_watch.append(leg.contract.token)
