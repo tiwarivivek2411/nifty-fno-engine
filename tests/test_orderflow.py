@@ -281,3 +281,35 @@ def test_daily_algo_summary_and_combos(tmp_path):
     assert summary["recommended_combos"][0]["pair"] == "vwap_intraday + footprint"
     digest = format_telegram_digest(summary)
     assert "vwap_intraday + footprint" in digest
+
+
+def test_backtest_board_suites(tmp_path):
+    import csv
+    from src.backtest_board import load_backtest_snapshot
+
+    bt_dir = tmp_path / "backtest_reports"
+    sub = bt_dir / "orderflow_1lakh_1m_real"
+    sub.mkdir(parents=True)
+
+    cols = [
+        "strategy_key", "algo", "execution_mode", "sl_tp_preset", "timeframe",
+        "dte_mode", "strike_offset", "starting_balance", "final_balance",
+        "realized_pnl", "total_charges", "return_pct", "closed_trades", "win_rate_pct", "rejected_no_quote"
+    ]
+    with open(bt_dir / "summary.csv", "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(cols)
+        w.writerow(["supertrend__PLAIN_OPTION_BUY__FIXED_15X__5m__INCLUDE_0DTE__ATM", "Supertrend", "PLAIN_OPTION_BUY", "FIXED_15X", "5m", "INCLUDE_0DTE", "ATM", 1000000.0, 1200000.0, 200000.0, 100.0, 20.0, 10, 60.0, 0])
+    with open(sub / "summary.csv", "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(cols)
+        w.writerow(["delta_surge__PLAIN_OPTION_BUY__FIXED_15X__1m__INCLUDE_0DTE__ATM", "Delta_Surge_20_1.5", "PLAIN_OPTION_BUY", "FIXED_15X", "1m", "INCLUDE_0DTE", "ATM", 100000.0, 113870.0, 13870.0, 50.0, 13.87, 43, 41.86, 0])
+
+    all_s = load_backtest_snapshot(str(bt_dir), suite="all")
+    assert all_s["count"] == 2
+    of_s = load_backtest_snapshot(str(bt_dir), suite="of")
+    assert of_s["count"] == 1 and "Delta_Surge_20_1.5" in of_s["top"][0]["algo"]
+    one_l = load_backtest_snapshot(str(bt_dir), suite="1lakh")
+    assert one_l["count"] == 1 and one_l["top"][0]["return_pct"] == 13.87
+    ten_l = load_backtest_snapshot(str(bt_dir), suite="10lakh")
+    assert ten_l["count"] == 1 and ten_l["top"][0]["return_pct"] == 20.0

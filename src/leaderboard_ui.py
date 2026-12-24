@@ -86,6 +86,7 @@ def render_leaderboard_html(
     limit: int = 20,
     title: str = "Live Algo Leaderboard",
     per_algo: bool = True,
+    extra_nav_html: str = "",
 ) -> str:
     """Return the self-contained dashboard HTML.
 
@@ -98,6 +99,7 @@ def render_leaderboard_html(
         .replace("__LIMIT__", str(int(limit)))
         .replace("__TITLE__", title)
         .replace("__PER_ALGO__", "true" if per_algo else "false")
+        .replace("__EXTRA_NAV__", extra_nav_html)
     )
 
 
@@ -218,6 +220,7 @@ _TEMPLATE = r"""<!doctype html>
     <a class="chip" href="/leaderboard/top">All</a>
     <a class="chip" href="/leaderboard/orderflow">Orderflow</a>
     <a class="chip" href="/leaderboard/1lakh">1-Lakh</a>
+    <a class="chip" href="/leaderboard/backtests">Backtests</a>
     <span class="chip">Engines <b id="chip-engines">–</b></span>
     <span class="chip">Updated <b id="chip-updated">–</b></span>
     <span class="chip">Next refresh <b id="chip-next">–</b>s</span>
@@ -225,6 +228,7 @@ _TEMPLATE = r"""<!doctype html>
   </div>
 </header>
 <main>
+  __EXTRA_NAV__
   <div class="err" id="err"></div>
   <section class="cards">
     <div class="card"><div class="label">Top P&amp;L</div><div class="value" id="stat-top">–</div></div>

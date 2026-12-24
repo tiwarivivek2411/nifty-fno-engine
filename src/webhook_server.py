@@ -10,6 +10,7 @@ from .angel_client import AngelFNOClient
 from .data_feed import NiftyTickToCandleAggregator, parse_timeframe, parse_timeframe_list
 from .engine import PaperTradingEngine
 from .leaderboard_ui import dedupe_and_rank, render_leaderboard_html
+from .backtest_board import load_backtest_snapshot
 from .nifty_universe import NIFTY_SPOT_TOKEN, is_valid_nifty_spot, validate_nifty_payload
 from .orderflow_alerts import ORDERFLOW_ALGO_KEYS
 from .strategy_factory import StrategyFactory
@@ -501,6 +502,34 @@ def create_webhook_app(
                 limit=20,
                 title="NIFTY F&O — 1-Lakh Capital Leaderboard",
                 per_algo=False,
+            ),
+            mimetype="text/html",
+        )
+
+    @app.get("/api/leaderboard/backtests")
+    def api_leaderboard_backtests():
+        suite = (request.args.get("suite") or "all").strip().lower()
+        return jsonify(load_backtest_snapshot(report_root="backtest_reports", suite=suite, limit=20))
+
+    @app.get("/leaderboard/backtests")
+    def leaderboard_backtests():
+        suite = (request.args.get("suite") or "all").strip().lower()
+        nav = (
+            '<div class="chips" style="margin-bottom:14px">'
+            '<a class="chip" href="/leaderboard/backtests?suite=all">All Backtests</a>'
+            '<a class="chip" href="/leaderboard/backtests?suite=of">BT × Orderflow</a>'
+            '<a class="chip" href="/leaderboard/backtests?suite=1lakh">BT × 1 Lakh</a>'
+            '<a class="chip" href="/leaderboard/backtests?suite=10lakh">BT × 10 Lakh Full</a>'
+            "</div>"
+        )
+        return Response(
+            render_leaderboard_html(
+                api_url=f"/api/leaderboard/backtests?suite={quote(suite)}",
+                refresh_seconds=120,
+                limit=20,
+                title=f"NIFTY F&O — Backtest Results ({suite.upper()})",
+                per_algo=False,
+                extra_nav_html=nav,
             ),
             mimetype="text/html",
         )

@@ -35,6 +35,7 @@ REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_DIR not in sys.path:
     sys.path.insert(0, REPO_DIR)
 
+from src.backtest_board import load_backtest_snapshot  # noqa: E402
 from src.leaderboard_ui import dedupe_and_rank, render_leaderboard_html  # noqa: E402
 from src.orderflow_alerts import ORDERFLOW_ALGO_KEYS  # noqa: E402
 from src.trades_data import build_trades_payload, daily_pnl_series, is_safe_key  # noqa: E402
@@ -357,6 +358,26 @@ class Handler(BaseHTTPRequestHandler):
                 per_algo=False,
             )
             self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
+        elif path == "/leaderboard/backtests":
+            query = parse_qs(urlparse(self.path).query)
+            suite = (query.get("suite") or ["all"])[0].strip().lower()
+            nav = (
+                '<div class="chips" style="margin-bottom:14px">'
+                '<a class="chip" href="/leaderboard/backtests?suite=all">All Backtests</a>'
+                '<a class="chip" href="/leaderboard/backtests?suite=of">BT × Orderflow</a>'
+                '<a class="chip" href="/leaderboard/backtests?suite=1lakh">BT × 1 Lakh</a>'
+                '<a class="chip" href="/leaderboard/backtests?suite=10lakh">BT × 10 Lakh Full</a>'
+                "</div>"
+            )
+            html = render_leaderboard_html(
+                api_url=f"/api/leaderboard/backtests?suite={quote(suite)}",
+                refresh_seconds=120,
+                limit=self.limit,
+                title=f"NIFTY F&O — Backtest Results ({suite.upper()})",
+                per_algo=False,
+                extra_nav_html=nav,
+            )
+            self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
         elif path == "/trades":
             key = self._query_key()
             if not is_safe_key(key):
@@ -377,6 +398,16 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, payload, "application/json")
         elif path == "/api/leaderboard/1lakh":
             payload = json.dumps(self.store.filtered_snapshot(capital_target=100_000.0), separators=(",", ":")).encode("utf-8")
+            self._send(200, payload, "application/json")
+        elif path == "/api/leaderboard/backtests":
+            query = parse_qs(urlparse(self.path).query)
+            suite = (query.get("suite") or ["all"])[0].strip().lower()
+            snap = load_backtest_snapshot(
+                report_root=os.path.join(REPO_DIR, "backtest_reports"),
+                suite=suite,
+                limit=self.limit,
+            )
+            payload = json.dumps(snap, separators=(",", ":")).encode("utf-8")
             self._send(200, payload, "application/json")
         elif path == "/api/trades":
             key = self._query_key()
