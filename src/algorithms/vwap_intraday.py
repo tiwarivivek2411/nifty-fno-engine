@@ -7,26 +7,40 @@ class VWAPTrendAlgo(BaseAlgorithm):
         self.name = "VWAP_Intraday"
 
     def generate_bias(self) -> str:
-        if len(self.data_buffer) < 5:
+        n = len(self._rows)
+        if n < 5:
             return "HOLD"
 
-        df = self.data_buffer.copy()
-        if "timestamp" in df.columns:
-            df["date"] = df["timestamp"].astype(str).str[:10]
-        else:
-            df["date"] = "session"
+        # Fast O(N) pure-Python session VWAP without DataFrame copy/groupby overhead
+        cum_pv = 0.0
+        cum_vol = 0.0
+        curr_date = None
+        prev_vwap = 0.0
+        curr_vwap = 0.0
 
-        typical = (df["high"] + df["low"] + df["close"]) / 3.0
-        vol = df["volume"].where(df["volume"] > 0, 1.0)
-        df["pv"] = typical * vol
-        df["cum_pv"] = df.groupby("date")["pv"].cumsum()
-        df["cum_vol"] = vol.groupby(df["date"]).cumsum()
-        df["vwap"] = df["cum_pv"] / df["cum_vol"].replace(0, 1.0)
+        for idx, r in enumerate(self._rows):
+            ts = r.get("timestamp")
+            d = str(ts)[:10] if ts is not None else "session"
+            if d != curr_date:
+                curr_date = d
+                cum_pv = 0.0
+                cum_vol = 0.0
+            typical = (float(r["high"]) + float(r["low"]) + float(r["close"])) / 3.0
+            vol = float(r.get("volume", 0.0) or 0.0)
+            if vol <= 0.0:
+                vol = 1.0
+            cum_pv += typical * vol
+            cum_vol += vol
+            vwap = cum_pv / (cum_vol if cum_vol != 0.0 else 1.0)
+            if idx == n - 2:
+                prev_vwap = vwap
+            elif idx == n - 1:
+                curr_vwap = vwap
 
-        curr = df.iloc[-1]
-        prev = df.iloc[-2]
-        if prev["close"] <= prev["vwap"] and curr["close"] > curr["vwap"]:
+        prev_close = self._closes[-2]
+        curr_close = self._closes[-1]
+        if prev_close <= prev_vwap and curr_close > curr_vwap:
             return "BULLISH"
-        if prev["close"] >= prev["vwap"] and curr["close"] < curr["vwap"]:
+        if prev_close >= prev_vwap and curr_close < curr_vwap:
             return "BEARISH"
         return "HOLD"
