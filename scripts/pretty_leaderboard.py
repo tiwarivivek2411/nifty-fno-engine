@@ -36,6 +36,7 @@ if REPO_DIR not in sys.path:
     sys.path.insert(0, REPO_DIR)
 
 from src.leaderboard_ui import dedupe_and_rank, render_leaderboard_html  # noqa: E402
+from src.orderflow_alerts import ORDERFLOW_ALGO_KEYS  # noqa: E402
 from src.trades_data import build_trades_payload, daily_pnl_series, is_safe_key  # noqa: E402
 from src.trades_ui import render_trades_html  # noqa: E402
 
@@ -194,11 +195,42 @@ class SnapshotStore:
             },
         }
         with self._lock:
+            self._all_rows = list(rows)
             self._top = top
             self._engines = engines
             self._updated_at = snapshot["updated_at"]
             self._save_history()
         return snapshot
+
+    def filtered_snapshot(self, algo_only: bool = False, capital_target: Optional[float] = None) -> dict:
+        with self._lock:
+            pool = list(getattr(self, "_all_rows", []))
+            updated_at = self._updated_at
+        if algo_only:
+            pool = [
+                r for r in pool
+                if str(r.get("strategy_key", "")).split("__", 1)[0].lower() in ORDERFLOW_ALGO_KEYS
+            ]
+        if capital_target is not None:
+            pool = [
+                r for r in pool
+                if abs(_safe_float(r.get("starting_balance")) - capital_target) < 1.0
+            ]
+        ranked = dedupe_and_rank(pool, limit=self.limit)
+        for row in ranked:
+            self._attach_daily(row)
+        return {
+            "updated_at": updated_at,
+            "engines": len(pool),
+            "count": len(ranked),
+            "top": ranked,
+            "history": {
+                (r.get("history_key") or r["strategy_key"]): self._history.get(
+                    r.get("history_key") or r["strategy_key"], []
+                )
+                for r in ranked
+            },
+        }
 
     def snapshot(self) -> dict:
         with self._lock:
@@ -261,12 +293,28 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):  # noqa: N802
         path = urlparse(self.path).path
-        if path in ("/", "/leaderboard", "/leaderboard/top"):
+        if path in ("/", "/top", "/leaderboard", "/leaderboard/top"):
             html = render_leaderboard_html(
                 api_url="/api/leaderboard/top",
                 refresh_seconds=self.refresh_seconds,
                 limit=self.limit,
                 title="NIFTY F&O — Live Algo Leaderboard",
+            )
+            self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
+        elif path == "/leaderboard/orderflow":
+            html = render_leaderboard_html(
+                api_url="/api/leaderboard/orderflow",
+                refresh_seconds=self.refresh_seconds,
+                limit=self.limit,
+                title="NIFTY F&O — Orderflow Leaderboard",
+            )
+            self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
+        elif path == "/leaderboard/1lakh":
+            html = render_leaderboard_html(
+                api_url="/api/leaderboard/1lakh",
+                refresh_seconds=self.refresh_seconds,
+                limit=self.limit,
+                title="NIFTY F&O — 1-Lakh Capital Leaderboard",
             )
             self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
         elif path == "/trades":
@@ -283,6 +331,12 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
         elif path == "/api/leaderboard/top":
             payload = json.dumps(self.store.snapshot(), separators=(",", ":")).encode("utf-8")
+            self._send(200, payload, "application/json")
+        elif path == "/api/leaderboard/orderflow":
+            payload = json.dumps(self.store.filtered_snapshot(algo_only=True), separators=(",", ":")).encode("utf-8")
+            self._send(200, payload, "application/json")
+        elif path == "/api/leaderboard/1lakh":
+            payload = json.dumps(self.store.filtered_snapshot(capital_target=100_000.0), separators=(",", ":")).encode("utf-8")
             self._send(200, payload, "application/json")
         elif path == "/api/trades":
             key = self._query_key()

@@ -467,6 +467,7 @@ def create_webhook_app(
             pass
         return jsonify({"leaderboard": rows})
 
+    @app.get("/top")
     @app.get("/leaderboard/top")
     def leaderboard_top():
         """Beautified top-20 dashboard (reads the same JSON as /leaderboard)."""
