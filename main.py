@@ -28,15 +28,45 @@ from src.option_pricing import (
     estimate_naked_sell_margin,
 )
 from src.orderflow import OrderflowTracker
-from src.orderflow_alerts import OrderflowTelegramNotifier
+from src.orderflow_alerts import ORDERFLOW_ALGO_KEYS, OrderflowTelegramNotifier
 from src.strategy_factory import StrategyFactory
 from src.totp_notifier import TotpNotificationConfig, TotpNotifier, wait_for_remote_totp
 from src.webhook_server import create_webhook_app
 
 
+def _deep_merge(base: dict, override: dict) -> dict:
+    merged = dict(base)
+    for k, v in override.items():
+        if k == "extends":
+            continue
+        if isinstance(v, dict) and isinstance(merged.get(k), dict):
+            merged[k] = _deep_merge(merged[k], v)
+        else:
+            merged[k] = v
+    return merged
+
+
 def load_config(path: str = "config/default_config.json") -> dict:
     with open(path, "r") as f:
-        return json.load(f)
+        data = json.load(f)
+    extends = data.get("extends")
+    if extends:
+        parent_path = os.path.join(os.path.dirname(path), extends)
+        parent = load_config(parent_path)
+        return _deep_merge(parent, data)
+    return data
+
+
+def parse_capital_arg(val: Optional[str]) -> Optional[float]:
+    raw = str(val or "").strip().lower().replace(",", "").replace("_", "")
+    if not raw:
+        return None
+    if raw.endswith("lakh") or raw.endswith("lakhs"):
+        num = raw.replace("lakhs", "").replace("lakh", "").strip()
+        return float(num) * 100_000.0
+    if raw.endswith("l"):
+        return float(raw[:-1].strip()) * 100_000.0
+    return float(raw)
 
 
 def load_angel_credentials(cred_config_path: Optional[str] = None) -> Dict[str, str]:
@@ -124,7 +154,18 @@ def _split_csv_arg(val: str, all_items: list) -> list:
     raw = str(val or "").strip()
     if not raw or raw.lower() == "all":
         return list(all_items)
-    return [x.strip() for x in raw.split(",") if x.strip()]
+    out = []
+    for part in raw.split(","):
+        p = part.strip()
+        if not p:
+            continue
+        if p.lower() == "orderflow":
+            for k in sorted(ORDERFLOW_ALGO_KEYS):
+                if k in all_items and k not in out:
+                    out.append(k)
+        elif p not in out:
+            out.append(p)
+    return out
 
 
 def build_engines_from_args(args, config: dict, angel_client=None, universe=None) -> Dict:
@@ -316,6 +357,7 @@ def main():
         default="webhook",
     )
     parser.add_argument("--config", default="config/default_config.json")
+    parser.add_argument("--capital", default=None, help="Optional starting capital override (e.g. 100000, 1lakh, 1L)")
     parser.add_argument("--cred-config", default=None, help="Optional credentials JSON path (e.g. config.json)")
     parser.add_argument("--algo", default="supertrend", help="Algorithm name or 'all'")
     parser.add_argument(
@@ -418,6 +460,12 @@ def main():
     args = parser.parse_args()
 
     config = load_config(args.config)
+    cap_override = parse_capital_arg(getattr(args, "capital", None))
+    if cap_override is not None:
+        acct = config.setdefault("account", {})
+        acct["starting_balance"] = cap_override
+        if "ledger_root" not in acct:
+            acct["ledger_root"] = f"data/paper_trades/matrix_{int(cap_override)}"
     interval = args.interval or config.get("webhook", {}).get("interval", "ONE_MINUTE")
     timeframes = parse_timeframe_list(interval)
     totp_cfg = config.get("totp_notifications", {})

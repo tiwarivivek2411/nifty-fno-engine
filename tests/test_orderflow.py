@@ -93,3 +93,27 @@ def test_orderflow_algorithms_directional_signals():
         bear = cls()
         _feed_series(bear, 25, bullish=False)
         assert bear.generate_bias() == "BEARISH", f"{cls.__name__} expected BEARISH"
+
+
+def test_orderflow_1lakh_mode_config_and_cli_helpers():
+    from main import _split_csv_arg, load_config, parse_capital_arg
+    from src.models import ExecutionMode
+    from src.risk_manager import RiskManager
+    from src.strategy_factory import StrategyFactory
+
+    cfg = load_config("config/orderflow_1lakh.json")
+    assert cfg["account"]["starting_balance"] == 100000.0
+    assert cfg["account"]["ledger_root"] == "data/paper_trades/matrix_orderflow_1L"
+    assert "FIXED_15X" in cfg["risk_management"]["sl_tp_presets"]
+
+    assert parse_capital_arg("1lakh") == 100000.0
+    assert parse_capital_arg("1L") == 100000.0
+    assert parse_capital_arg("100000") == 100000.0
+
+    algos = _split_csv_arg("orderflow", StrategyFactory.list_algorithms())
+    assert algos == ["cvd_divergence", "delta_surge", "oi_flow", "orderbook_imbalance"]
+
+    rm = RiskManager(cfg)
+    # 1 lot (65 qty * Rs 150 = Rs 9,750) fits within 25% plain_buy budget (Rs 25,000) on 1L capital
+    sizing = rm.calculate_lots(9750.0, ExecutionMode.PLAIN_OPTION_BUY, 100000.0, 100000.0)
+    assert sizing["lots"] >= 1

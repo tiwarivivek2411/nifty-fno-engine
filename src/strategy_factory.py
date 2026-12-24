@@ -166,6 +166,7 @@ class StrategyFactory:
             expiry_weekday=int(config.get("nifty", {}).get("expiry_weekday", 3)),
         )
         starting_bal = float(config.get("account", {}).get("starting_balance", 1_000_000.0))
+        ledger_root = str(config.get("account", {}).get("ledger_root") or ledger_root)
 
         for off in offsets:
             for dte in dtes:
