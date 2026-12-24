@@ -12,6 +12,10 @@ ORDERFLOW_ALGO_KEYS: Set[str] = {
     "delta_surge",
     "oi_flow",
     "footprint",
+    "footprint_poc_rejection",
+    "footprint_absorption",
+    "cvd_slope",
+    "flow_exhaustion",
 }
 
 

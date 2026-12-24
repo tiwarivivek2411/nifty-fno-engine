@@ -24,6 +24,12 @@ from .orderbook_imbalance import OrderbookImbalanceAlgo
 from .delta_surge import DeltaSurgeAlgo
 from .oi_flow import OIFlowAlgo
 from .footprint import FootprintImbalanceAlgo
+from .footprint_variants import (
+    CVDSlopeAlgo,
+    FlowExhaustionAlgo,
+    FootprintAbsorptionAlgo,
+    FootprintPOCRejectionAlgo,
+)
 
 ALGO_REGISTRY = {
     "supertrend": SupertrendAlgo,
@@ -51,6 +57,10 @@ ALGO_REGISTRY = {
     "delta_surge": DeltaSurgeAlgo,
     "oi_flow": OIFlowAlgo,
     "footprint": FootprintImbalanceAlgo,
+    "footprint_poc_rejection": FootprintPOCRejectionAlgo,
+    "footprint_absorption": FootprintAbsorptionAlgo,
+    "cvd_slope": CVDSlopeAlgo,
+    "flow_exhaustion": FlowExhaustionAlgo,
 }
 
 __all__ = [
@@ -81,4 +91,8 @@ __all__ = [
     "DeltaSurgeAlgo",
     "OIFlowAlgo",
     "FootprintImbalanceAlgo",
+    "FootprintPOCRejectionAlgo",
+    "FootprintAbsorptionAlgo",
+    "CVDSlopeAlgo",
+    "FlowExhaustionAlgo",
 ]

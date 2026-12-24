@@ -111,7 +111,17 @@ def test_orderflow_1lakh_mode_config_and_cli_helpers():
     assert parse_capital_arg("100000") == 100000.0
 
     algos = _split_csv_arg("orderflow", StrategyFactory.list_algorithms())
-    assert algos == ["cvd_divergence", "delta_surge", "footprint", "oi_flow", "orderbook_imbalance"]
+    assert algos == [
+        "cvd_divergence",
+        "cvd_slope",
+        "delta_surge",
+        "flow_exhaustion",
+        "footprint",
+        "footprint_absorption",
+        "footprint_poc_rejection",
+        "oi_flow",
+        "orderbook_imbalance",
+    ]
 
     rm = RiskManager(cfg)
     # 1 lot (65 qty * Rs 150 = Rs 9,750) fits within 25% plain_buy budget (Rs 25,000) on 1L capital
