@@ -57,6 +57,7 @@
     "cvd_divergence",
     "orderbook_imbalance",
     "delta_surge",
-    "oi_flow"
+    "oi_flow",
+    "footprint"
   ]
 }

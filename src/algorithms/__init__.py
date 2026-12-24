@@ -23,6 +23,7 @@ from .cvd_divergence import CVDDivergenceAlgo
 from .orderbook_imbalance import OrderbookImbalanceAlgo
 from .delta_surge import DeltaSurgeAlgo
 from .oi_flow import OIFlowAlgo
+from .footprint import FootprintImbalanceAlgo
 
 ALGO_REGISTRY = {
     "supertrend": SupertrendAlgo,
@@ -49,6 +50,7 @@ ALGO_REGISTRY = {
     "orderbook_imbalance": OrderbookImbalanceAlgo,
     "delta_surge": DeltaSurgeAlgo,
     "oi_flow": OIFlowAlgo,
+    "footprint": FootprintImbalanceAlgo,
 }
 
 __all__ = [
@@ -78,4 +80,5 @@ __all__ = [
     "OrderbookImbalanceAlgo",
     "DeltaSurgeAlgo",
     "OIFlowAlgo",
+    "FootprintImbalanceAlgo",
 ]

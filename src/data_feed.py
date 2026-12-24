@@ -276,11 +276,23 @@ class AngelNiftyWebSocketFeed:
             [{"exchangeType": SmartWebSocketV2.NSE_CM, "tokens": [NIFTY_SPOT_TOKEN]}],
         )
         if self.fno_tokens:
-            self.ws.subscribe(
-                "niftyfno02",
-                self.fno_mode,
-                [{"exchangeType": SmartWebSocketV2.NSE_FO, "tokens": self.fno_tokens}],
-            )
+            fut_tokens = [
+                t for t in self.fno_tokens
+                if (self.universe.by_token.get(t) and self.universe.by_token[t].option_type == "FUT")
+            ]
+            opt_tokens = [t for t in self.fno_tokens if t not in fut_tokens]
+            if opt_tokens:
+                self.ws.subscribe(
+                    "niftyfno02",
+                    self.fno_mode,
+                    [{"exchangeType": SmartWebSocketV2.NSE_FO, "tokens": opt_tokens}],
+                )
+            if fut_tokens:
+                self.ws.subscribe(
+                    "niftyfut01",
+                    SmartWebSocketV2.SNAP_QUOTE,
+                    [{"exchangeType": SmartWebSocketV2.NSE_FO, "tokens": fut_tokens}],
+                )
 
     def _on_data(self, wsapp, data: dict) -> None:
         token = str(data.get("token", "")).strip()
@@ -301,6 +313,10 @@ class AngelNiftyWebSocketFeed:
         elif token in self.universe.by_token:
             contract = self.universe.by_token[token]
             if self.orderflow_tracker is not None:
+                best_b = data.get("best_5_buy_data") or []
+                best_s = data.get("best_5_sell_data") or []
+                best_bid = float(best_b[0].get("price", 0) or 0) / 100.0 if best_b and isinstance(best_b[0], dict) else 0.0
+                best_ask = float(best_s[0].get("price", 0) or 0) / 100.0 if best_s and isinstance(best_s[0], dict) else 0.0
                 self.orderflow_tracker.on_tick(
                     token=token,
                     option_type=contract.option_type,
@@ -310,6 +326,8 @@ class AngelNiftyWebSocketFeed:
                     buy_qty=float(data.get("total_buy_quantity", 0) or 0),
                     sell_qty=float(data.get("total_sell_quantity", 0) or 0),
                     open_interest=float(data.get("open_interest", 0) or 0),
+                    best_bid=best_bid,
+                    best_ask=best_ask,
                 )
             if self.on_fno_tick:
                 self.on_fno_tick(contract.symbol, ltp, data)

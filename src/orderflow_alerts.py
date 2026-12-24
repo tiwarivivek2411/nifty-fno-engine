@@ -11,6 +11,7 @@ ORDERFLOW_ALGO_KEYS: Set[str] = {
     "orderbook_imbalance",
     "delta_surge",
     "oi_flow",
+    "footprint",
 }
 
 

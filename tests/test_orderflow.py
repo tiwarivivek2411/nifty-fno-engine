@@ -111,7 +111,7 @@ def test_orderflow_1lakh_mode_config_and_cli_helpers():
     assert parse_capital_arg("100000") == 100000.0
 
     algos = _split_csv_arg("orderflow", StrategyFactory.list_algorithms())
-    assert algos == ["cvd_divergence", "delta_surge", "oi_flow", "orderbook_imbalance"]
+    assert algos == ["cvd_divergence", "delta_surge", "footprint", "oi_flow", "orderbook_imbalance"]
 
     rm = RiskManager(cfg)
     # 1 lot (65 qty * Rs 150 = Rs 9,750) fits within 25% plain_buy budget (Rs 25,000) on 1L capital
@@ -198,3 +198,76 @@ def test_per_algo_1lakh_pool_in_orderflow_1lakh_config():
     e_cvd_5m.capital_pool.reserve("cvd_divergence", "P1", 85_000.0)
     assert e_cvd_15m.capital_pool.available_for("cvd_divergence") == 15_000.0
     assert e_vwap_5m.capital_pool.available_for("vwap_intraday") == 100_000.0
+
+
+def test_footprint_quote_rule_and_algo():
+    from src.algorithms import FootprintImbalanceAlgo
+
+    tracker = OrderflowTracker(footprint_step=5.0)
+    tracker.register_channel("5m")
+
+    # Baseline FUT tick
+    tracker.on_tick("9001", "FUT", ltp=25300.0, cum_volume=1000, best_bid=25299.0, best_ask=25301.0)
+    # Stacked ask-side (buyer-initiated) trades across 25305 & 25310
+    tracker.on_tick("9001", "FUT", ltp=25305.0, last_traded_qty=300, cum_volume=1300, best_bid=25304.0, best_ask=25305.0)
+    tracker.on_tick("9001", "FUT", ltp=25310.0, last_traded_qty=400, cum_volume=1700, best_bid=25309.0, best_ask=25310.0)
+    snap = tracker.snapshot_and_reset("5m")
+    assert snap["fp_delta"] == 700.0
+    assert snap["fp_poc"] == 25310.0
+    assert snap["fp_imb_bull"] == 2
+    assert snap["fp_imb_bear"] == 0
+
+    algo = FootprintImbalanceAlgo()
+    for i in range(15):
+        algo.on_data(
+            {
+                "timestamp": f"2026-12-24 10:{i:02d}:00",
+                "open": 25300.0 + i * 5,
+                "high": 25308.0 + i * 5,
+                "low": 25298.0 + i * 5,
+                "close": 25306.0 + i * 5,
+                "volume": 500.0,
+                "fp_delta": 700.0,
+                "fp_poc": 25302.0 + i * 5,
+                "fp_imb_bull": 2,
+                "fp_imb_bear": 0,
+            }
+        )
+    assert algo.generate_bias() == "BULLISH"
+
+
+def test_daily_algo_summary_and_combos(tmp_path):
+    import json
+    from src.daily_summary import format_telegram_digest, generate_daily_algo_summary
+
+    m_dir = tmp_path / "matrix"
+    r_dir = tmp_path / "reports"
+    m_dir.mkdir()
+    for key, algo, tf, pnl, wr in [
+        ("vwap_intraday__HEDGED_OPTION_BUY__SL50_TP100__15m__INCLUDE_0DTE__OTM", "VWAP_Intraday", "15m", 120000.0, 75.0),
+        ("vwap_intraday__PLAIN_OPTION_BUY__SL10_TP20__1m__INCLUDE_0DTE__ATM", "VWAP_Intraday", "1m", -15000.0, 35.0),
+        ("footprint__HEDGED_OPTION_BUY__FIXED_15X__5m__INCLUDE_0DTE__OTM", "Footprint_Imbalance_10_2", "5m", 85000.0, 68.0),
+    ]:
+        (m_dir / f"{key}_state.json").write_text(
+            json.dumps(
+                {
+                    "algo": algo,
+                    "execution_mode": key.split("__")[1],
+                    "sl_tp_preset": key.split("__")[2],
+                    "timeframe": tf,
+                    "strike_offset": key.split("__")[5],
+                    "starting_balance": 1_000_000.0,
+                    "realized_pnl": pnl,
+                    "unrealized_pnl": 0.0,
+                    "closed_trades_count": 10,
+                    "win_rate_pct": wr,
+                }
+            )
+        )
+
+    summary = generate_daily_algo_summary(matrix_dir=str(m_dir), report_dir=str(r_dir), report_date="2026-12-24")
+    assert summary["total_algos"] == 2
+    assert summary["algos"][0]["algo_key"] == "vwap_intraday"
+    assert summary["recommended_combos"][0]["pair"] == "vwap_intraday + footprint"
+    digest = format_telegram_digest(summary)
+    assert "vwap_intraday + footprint" in digest

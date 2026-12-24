@@ -11,6 +11,7 @@
       "orderbook_imbalance",
       "delta_surge",
       "oi_flow",
+      "footprint",
       "vwap_intraday",
       "atr_breakout",
       "parabolic_sar",

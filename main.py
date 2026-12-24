@@ -27,6 +27,7 @@ from src.option_pricing import (
     estimate_hedged_sell_margin,
     estimate_naked_sell_margin,
 )
+from src.daily_summary import format_telegram_digest, generate_daily_algo_summary
 from src.orderflow import OrderflowTracker
 from src.orderflow_alerts import ORDERFLOW_ALGO_KEYS, OrderflowTelegramNotifier
 from src.strategy_factory import StrategyFactory
@@ -357,6 +358,7 @@ def main():
             "margin-demo",
             "totp-notify",
             "totp-listen",
+            "daily-summary",
         ],
         default="webhook",
     )
@@ -486,6 +488,13 @@ def main():
 
     if args.mode == "margin-demo":
         run_margin_demo(config=config)
+        return
+
+    if args.mode == "daily-summary":
+        m_dir = str(config.get("account", {}).get("ledger_root") or "data/paper_trades/matrix")
+        summary = generate_daily_algo_summary(matrix_dir=m_dir)
+        print(f"Daily Algo Summary saved to {summary['md_path']} and {summary['json_path']}")
+        print(format_telegram_digest(summary, top_n=10))
         return
 
     if args.mode == "totp-notify":
@@ -837,6 +846,9 @@ def main():
                     )
                     if not str(c.token).startswith("SYN_")
                 )
+        fut_contract = universe.get_nearest_futures_contract()
+        if fut_contract and not str(fut_contract.token).startswith("SYN_"):
+            initial_tokens.append(str(fut_contract.token))
         feed = AngelNiftyWebSocketFeed(
             angel_client=client,
             universe=universe,
@@ -863,7 +875,15 @@ def main():
             while True:
                 now = time.time()
                 if args.exit_after_close and datetime.now().strftime("%H:%M") >= "15:35":
-                    print(f"[{datetime.now().strftime('%H:%M:%S')}] Market closed (>= 15:35); shutting down cleanly.")
+                    print(f"[{datetime.now().strftime('%H:%M:%S')}] Market closed (>= 15:35); generating daily summary & shutting down.")
+                    try:
+                        m_dir = str(config.get("account", {}).get("ledger_root") or "data/paper_trades/matrix")
+                        daily_sum = generate_daily_algo_summary(matrix_dir=m_dir)
+                        print(f"Daily summary saved: {daily_sum['md_path']}")
+                        if orderflow_notifier.enabled:
+                            orderflow_notifier._post_message(format_telegram_digest(daily_sum))
+                    except Exception as exc:
+                        print(f"Warning: daily summary generation failed: {exc}")
                     break
                 if watchdog.needs_restart(
                     now=now,

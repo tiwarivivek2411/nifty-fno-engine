@@ -384,3 +384,18 @@ class NiftyUniverse:
             if dt is not None and (dt.date() - ref).days >= min_dte:
                 valid.append(exp)
         return valid or self.expiries
+
+    def get_nearest_futures_contract(self, as_of_date: Optional[datetime] = None) -> Optional[OptionContract]:
+        """Return the nearest non-expired NIFTY Futures (FUTIDX) contract."""
+        ref = (as_of_date or datetime.now()).date()
+        futs = []
+        for c in self.contracts.values():
+            if c.option_type != "FUT":
+                continue
+            exp_dt = self.parse_expiry_date(c.expiry)
+            if exp_dt is not None and exp_dt.date() >= ref:
+                futs.append((exp_dt, c))
+        if not futs:
+            return None
+        futs.sort(key=lambda x: x[0])
+        return futs[0][1]
