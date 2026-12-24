@@ -173,8 +173,13 @@ class NiftyFNOBacktester:
 
         ts_quotes = quotes_by_ts if quotes_by_ts is not None else self.build_quotes_by_timestamp(quotes_df)
 
+        bt_cfg = dict(self.config)
+        bt_acct = dict(bt_cfg.get("account", {}))
+        bt_acct["share_algo_capital_pool"] = False
+        bt_cfg["account"] = bt_acct
+
         engines = StrategyFactory.generate_matrix(
-            config=self.config,
+            config=bt_cfg,
             algo_names=algo_names,
             execution_modes=execution_modes,
             sl_tp_presets=sl_tp_presets,
