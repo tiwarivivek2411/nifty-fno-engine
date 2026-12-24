@@ -225,6 +225,7 @@ class StrategyFactory:
                     "timeframe": s.get("timeframe", "1m"),
                     "dte_mode": s.get("dte_mode", DTEMode.INCLUDE_0DTE.value),
                     "strike_offset": s.get("strike_offset", "ATM"),
+                    "starting_balance": s["starting_balance"],
                     "account_value": s["account_value"],
                     "realized_pnl": s["realized_pnl"],
                     "unrealized_pnl": s["unrealized_pnl"],

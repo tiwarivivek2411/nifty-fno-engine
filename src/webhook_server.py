@@ -11,6 +11,7 @@ from .data_feed import NiftyTickToCandleAggregator, parse_timeframe, parse_timef
 from .engine import PaperTradingEngine
 from .leaderboard_ui import dedupe_and_rank, render_leaderboard_html
 from .nifty_universe import NIFTY_SPOT_TOKEN, is_valid_nifty_spot, validate_nifty_payload
+from .orderflow_alerts import ORDERFLOW_ALGO_KEYS
 from .strategy_factory import StrategyFactory
 from .totp_notifier import extract_totp_code, parse_whatsapp_inbound
 from .trades_data import build_trades_payload, daily_pnl_series, is_safe_key
@@ -424,6 +425,27 @@ def create_webhook_app(
     @app.get("/leaderboard")
     def leaderboard():
         rows = StrategyFactory.build_leaderboard(engines)
+        algo_filter = (request.args.get("algo") or "").strip().lower()
+        if algo_filter:
+            allowed_algos = set(ORDERFLOW_ALGO_KEYS) if algo_filter == "orderflow" else {
+                a.strip() for a in algo_filter.split(",") if a.strip()
+            }
+            rows = [
+                r for r in rows
+                if str(r.get("strategy_key", "")).split("__", 1)[0].lower() in allowed_algos
+            ]
+        cap_filter = (request.args.get("capital") or "").strip().lower().replace(",", "")
+        if cap_filter:
+            if cap_filter.endswith("lakh") or cap_filter.endswith("lakhs"):
+                target_cap = float(cap_filter.replace("lakhs", "").replace("lakh", "").strip()) * 100_000.0
+            elif cap_filter.endswith("l"):
+                target_cap = float(cap_filter[:-1].strip()) * 100_000.0
+            else:
+                target_cap = float(cap_filter)
+            rows = [
+                r for r in rows
+                if abs(float(r.get("starting_balance") or 0.0) - target_cap) < 1.0
+            ]
         # Attach the daily realized-P&L series only for the rows the dashboard
         # can display (its top-N, one per algorithm): reading 20 small ledgers
         # per request is cheap, reading all 10k would not be.
@@ -450,6 +472,32 @@ def create_webhook_app(
         """Beautified top-20 dashboard (reads the same JSON as /leaderboard)."""
         return Response(
             render_leaderboard_html(api_url="/leaderboard", refresh_seconds=60, limit=20),
+            mimetype="text/html",
+        )
+
+    @app.get("/leaderboard/orderflow")
+    def leaderboard_orderflow():
+        """Dedicated Orderflow algorithms dashboard."""
+        return Response(
+            render_leaderboard_html(
+                api_url="/leaderboard?algo=orderflow",
+                refresh_seconds=60,
+                limit=20,
+                title="NIFTY F&O — Orderflow Leaderboard",
+            ),
+            mimetype="text/html",
+        )
+
+    @app.get("/leaderboard/1lakh")
+    def leaderboard_1lakh():
+        """Dedicated 1-Lakh capital cohort dashboard."""
+        return Response(
+            render_leaderboard_html(
+                api_url="/leaderboard?capital=100000",
+                refresh_seconds=60,
+                limit=20,
+                title="NIFTY F&O — 1-Lakh Capital Leaderboard",
+            ),
             mimetype="text/html",
         )
 

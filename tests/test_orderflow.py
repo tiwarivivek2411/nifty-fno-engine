@@ -117,3 +117,35 @@ def test_orderflow_1lakh_mode_config_and_cli_helpers():
     # 1 lot (65 qty * Rs 150 = Rs 9,750) fits within 25% plain_buy budget (Rs 25,000) on 1L capital
     sizing = rm.calculate_lots(9750.0, ExecutionMode.PLAIN_OPTION_BUY, 100000.0, 100000.0)
     assert sizing["lots"] >= 1
+
+
+def test_orderflow_and_1lakh_leaderboard_routes():
+    from main import load_config
+    from src.strategy_factory import StrategyFactory
+    from src.webhook_server import create_webhook_app
+
+    cfg_10l = load_config("config/default_config.json")
+    cfg_1l = load_config("config/orderflow_1lakh.json")
+    eng_std = StrategyFactory.build_engine(
+        "supertrend", "PLAIN_OPTION_BUY", "FIXED_15X", cfg_10l, restore_state=False
+    )
+    eng_of = StrategyFactory.build_engine(
+        "cvd_divergence", "PLAIN_OPTION_BUY", "FIXED_15X", cfg_1l, restore_state=False
+    )
+    engines = {
+        "supertrend__PLAIN_OPTION_BUY__FIXED_15X": eng_std,
+        "cvd_divergence__PLAIN_OPTION_BUY__FIXED_15X": eng_of,
+    }
+    app = create_webhook_app(engines)
+    client = app.test_client()
+
+    r_of = client.get("/leaderboard?algo=orderflow").get_json()["leaderboard"]
+    assert len(r_of) == 1
+    assert r_of[0]["strategy_key"].startswith("cvd_divergence")
+
+    r_1l = client.get("/leaderboard?capital=100000").get_json()["leaderboard"]
+    assert len(r_1l) == 1
+    assert r_1l[0]["starting_balance"] == 100000.0
+
+    assert client.get("/leaderboard/orderflow").status_code == 200
+    assert client.get("/leaderboard/1lakh").status_code == 200

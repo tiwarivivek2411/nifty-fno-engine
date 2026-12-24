@@ -208,6 +208,9 @@ _TEMPLATE = r"""<!doctype html>
     <div class="sub">Top __LIMIT__ strategies by total P&amp;L &middot; click a header to sort &middot; click the trend for a daily P&amp;L / drawdown chart</div>
   </div>
   <div class="chips">
+    <a class="chip" href="/leaderboard/top">All</a>
+    <a class="chip" href="/leaderboard/orderflow">Orderflow</a>
+    <a class="chip" href="/leaderboard/1lakh">1-Lakh</a>
     <span class="chip">Engines <b id="chip-engines">–</b></span>
     <span class="chip">Updated <b id="chip-updated">–</b></span>
     <span class="chip">Next refresh <b id="chip-next">–</b>s</span>
