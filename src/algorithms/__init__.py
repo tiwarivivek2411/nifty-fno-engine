@@ -23,6 +23,7 @@ from .cvd_divergence import CVDDivergenceAlgo
 from .orderbook_imbalance import OrderbookImbalanceAlgo
 from .delta_surge import DeltaSurgeAlgo
 from .oi_flow import OIFlowAlgo, OIFlowCLVAlgo
+from .nifty_price_algos import NiftyLevelBreakoutAlgo, NiftySpotPullbackAlgo
 from .footprint import FootprintImbalanceAlgo
 from .footprint_variants import (
     CVDSlopeAlgo,
@@ -57,6 +58,8 @@ ALGO_REGISTRY = {
     "delta_surge": DeltaSurgeAlgo,
     "oi_flow": OIFlowAlgo,
     "oi_flow_clv": OIFlowCLVAlgo,
+    "nifty_level_breakout": NiftyLevelBreakoutAlgo,
+    "nifty_spot_pullback": NiftySpotPullbackAlgo,
     "footprint": FootprintImbalanceAlgo,
     "footprint_poc_rejection": FootprintPOCRejectionAlgo,
     "footprint_absorption": FootprintAbsorptionAlgo,
@@ -92,6 +95,8 @@ __all__ = [
     "DeltaSurgeAlgo",
     "OIFlowAlgo",
     "OIFlowCLVAlgo",
+    "NiftyLevelBreakoutAlgo",
+    "NiftySpotPullbackAlgo",
     "FootprintImbalanceAlgo",
     "FootprintPOCRejectionAlgo",
     "FootprintAbsorptionAlgo",
