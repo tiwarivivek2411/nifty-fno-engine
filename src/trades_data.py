@@ -153,6 +153,13 @@ def build_trades_payload(
     wins = sum(1 for t in closed if t["net_pnl"] > 0)
     starting = _float(starting_balance) or 1_000_000.0
 
+    bal = starting
+    for t in reversed(closed):
+        bal = round(bal + t["net_pnl"], 2)
+        t["balance_after"] = bal
+    for t in open_trades:
+        t["balance_after"] = None
+
     return {
         "key": key,
         "algo": str(meta.get("algo_name") or key.split("__")[0]),

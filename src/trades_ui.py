@@ -136,10 +136,10 @@ _TEMPLATE = r"""<!doctype html>
           <th>#</th><th>Time</th><th>Position</th><th class="bias">Bias</th>
           <th>Symbol</th><th class="num lots">Lots</th>
           <th class="num">Entry</th><th class="num">Exit</th>
-          <th class="num">P&amp;L</th><th class="num">P&amp;L %</th><th>Status</th>
+          <th class="num">P&amp;L</th><th class="num">P&amp;L %</th><th class="num">Avail Bal</th><th>Status</th>
         </tr>
       </thead>
-      <tbody id="rows"><tr><td colspan="11" class="empty">Loading trades…</td></tr></tbody>
+      <tbody id="rows"><tr><td colspan="12" class="empty">Loading trades…</td></tr></tbody>
     </table>
   </div>
 
@@ -241,6 +241,10 @@ function render() {
 
     tr.appendChild(el("td", "num " + cls(t.net_pnl), t.status === "CLOSED" ? money(t.net_pnl) : "–"));
     tr.appendChild(el("td", "num " + cls(t.net_pnl), t.status === "CLOSED" ? pct(t.net_pnl_pct) : "–"));
+    const balText = t.balance_after === null || t.balance_after === undefined
+      ? "–"
+      : "₹" + Number(t.balance_after).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    tr.appendChild(el("td", "num", balText));
 
     const status = el("td");
     status.appendChild(el("span", "badge " + (t.status === "OPEN" ? "open" : "closed"), t.status));
