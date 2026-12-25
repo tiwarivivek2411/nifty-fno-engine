@@ -72,6 +72,8 @@ def load_backtest_snapshot(
                         continue
                     if suite_norm in ("10lakh", "10l") and abs(sb - 1_000_000.0) >= 1.0:
                         continue
+                    if suite_norm in ("clean", "nolookahead") and not f_info["id"].startswith("clean_hedged_"):
+                        continue
                     pnl = _safe_float(r.get("realized_pnl"))
                     rows.append(
                         {

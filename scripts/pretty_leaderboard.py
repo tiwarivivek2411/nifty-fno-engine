@@ -366,6 +366,7 @@ class Handler(BaseHTTPRequestHandler):
                 '<a class="chip" href="/leaderboard/backtests?suite=all">All Backtests</a>'
                 '<a class="chip" href="/leaderboard/backtests?suite=of">BT × Orderflow</a>'
                 '<a class="chip" href="/leaderboard/backtests?suite=1lakh">BT × 1 Lakh</a>'
+                '<a class="chip" href="/leaderboard/backtests?suite=clean">BT × Clean 1L (No Lookahead)</a>'
                 '<a class="chip" href="/leaderboard/backtests?suite=10lakh">BT × 10 Lakh Full</a>'
                 "</div>"
             )
