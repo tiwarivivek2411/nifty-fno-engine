@@ -70,7 +70,12 @@ class PaperTradingEngine:
         self.dte_mode = (
             dte_mode if isinstance(dte_mode, DTEMode) else DTEMode(str(dte_mode).upper())
         )
-        self.min_dte = 1 if self.dte_mode == DTEMode.NO_0DTE else 0
+        if self.dte_mode == DTEMode.NEXT_WEEK:
+            self.min_dte = 7
+        elif self.dte_mode in (DTEMode.NO_0DTE, DTEMode.MONTHLY_ONLY):
+            self.min_dte = 1
+        else:
+            self.min_dte = 0
 
         nifty_cfg = config.get("nifty", {})
         self.universe = universe or NiftyUniverse(
@@ -381,6 +386,8 @@ class PaperTradingEngine:
         current_dt: datetime,
         expiry: Optional[str] = None,
     ) -> Optional[Position]:
+        if expiry is None and self.dte_mode == DTEMode.MONTHLY_ONLY and hasattr(self.universe, "get_monthly_expiry"):
+            expiry = self.universe.get_monthly_expiry(current_dt, min_dte=self.min_dte)
         try:
             spec = self.plan_builder.build_trade_spec(
                 bias=bias,

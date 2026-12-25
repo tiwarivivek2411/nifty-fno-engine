@@ -385,6 +385,20 @@ class NiftyUniverse:
                 valid.append(exp)
         return valid or self.expiries
 
+    def get_monthly_expiry(self, ref_date: Optional[datetime] = None, min_dte: int = 1) -> Optional[str]:
+        """Return the last expiry of the nearest active calendar month (monthly expiry)."""
+        ref_d = (ref_date or datetime.now()).date()
+        by_month: Dict[tuple, List[tuple]] = {}
+        for exp in self.expiries:
+            dt = self.parse_expiry_date(exp)
+            if dt is None or (dt.date() - ref_d).days < min_dte:
+                continue
+            by_month.setdefault((dt.year, dt.month), []).append((dt.date(), exp))
+        if not by_month:
+            return None
+        first_ym = sorted(by_month.keys())[0]
+        return max(by_month[first_ym], key=lambda x: x[0])[1]
+
     def get_nearest_futures_contract(self, as_of_date: Optional[datetime] = None) -> Optional[OptionContract]:
         """Return the nearest non-expired NIFTY Futures (FUTIDX) contract."""
         ref = (as_of_date or datetime.now()).date()

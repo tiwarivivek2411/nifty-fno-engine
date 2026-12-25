@@ -58,6 +58,8 @@ class StrategyFactory:
     def parse_dte_mode_list(spec: Optional[str]) -> List[str]:
         raw = (spec or DTEMode.INCLUDE_0DTE.value).strip().lower()
         if raw in ("all", "both"):
+            return [DTEMode.INCLUDE_0DTE.value, DTEMode.NO_0DTE.value]
+        if raw == "all_expiries":
             return [m.value for m in DTEMode]
         alias_map = {
             "include_0dte": DTEMode.INCLUDE_0DTE.value,
@@ -66,6 +68,9 @@ class StrategyFactory:
             "no_0dte": DTEMode.NO_0DTE.value,
             "exclude_0dte": DTEMode.NO_0DTE.value,
             "non_0dte": DTEMode.NO_0DTE.value,
+            "next_week": DTEMode.NEXT_WEEK.value,
+            "monthly": DTEMode.MONTHLY_ONLY.value,
+            "monthly_only": DTEMode.MONTHLY_ONLY.value,
         }
         out: List[str] = []
         for part in raw.split(","):

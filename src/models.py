@@ -13,6 +13,8 @@ class ExecutionMode(str, Enum):
 class DTEMode(str, Enum):
     INCLUDE_0DTE = "INCLUDE_0DTE"
     NO_0DTE = "NO_0DTE"
+    NEXT_WEEK = "NEXT_WEEK"
+    MONTHLY_ONLY = "MONTHLY_ONLY"
 
 
 class SLTPMode(str, Enum):
