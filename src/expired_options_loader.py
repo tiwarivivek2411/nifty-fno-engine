@@ -28,7 +28,7 @@ def load_expired_options_csv(
       - close (or ltp)
       - symbol (or tradingsymbol), OR (expiry + strike + option_type/right)
     """
-    df = pd.read_csv(csv_path)
+    df = pd.read_parquet(csv_path) if str(csv_path).lower().endswith(".parquet") else pd.read_csv(csv_path)
     if df.empty:
         return 0
 
@@ -47,19 +47,18 @@ def load_expired_options_csv(
     work["timestamp"] = pd.to_datetime(work[ts_col]).dt.strftime("%Y-%m-%d %H:%M:%S")
     work["close"] = work[px_col].astype(float)
 
-    if sym_col:
+    use_explicit_sym = bool(sym_col) and not (
+        exp_col and strike_col and right_col and (work[sym_col].astype(str).str.strip().str.upper() == "NIFTY").all()
+    )
+    if use_explicit_sym:
         work["_sym"] = work[sym_col].astype(str).str.strip().str.upper()
     elif exp_col and strike_col and right_col:
-        def _mk_sym(r) -> str:
-            opt = "CE" if str(r[right_col]).strip().upper() in ("CE", "CALL", "C") else "PE"
-            exp_dt = pd.to_datetime(r[exp_col])
-            exp_code = exp_dt.strftime("%d%b%y").upper()
-            st = int(round(float(r[strike_col])))
-            return f"NIFTY{exp_code}{st}{opt}"
-
-        work["_sym"] = work.apply(_mk_sym, axis=1)
+        exp_codes = pd.to_datetime(work[exp_col]).dt.strftime("%d%b%y").str.upper()
+        opts = work[right_col].astype(str).str.strip().str.upper().map(lambda x: "CE" if x in ("CE", "CALL", "C") else "PE")
+        strikes = work[strike_col].astype(float).round().astype(int).astype(str)
+        work["_sym"] = "NIFTY" + exp_codes + strikes + opts
     else:
-        raise ValueError("CSV must provide either 'symbol' or ('expiry', 'strike', 'option_type').")
+        raise ValueError("Dataset must provide full contract 'symbol' or ('expiry', 'strike', 'option_type').")
 
     loaded = 0
     for sym, sub in work.groupby("_sym"):
