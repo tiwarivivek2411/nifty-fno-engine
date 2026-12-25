@@ -322,6 +322,24 @@ class Handler(BaseHTTPRequestHandler):
         return (query.get("key") or [""])[0]
 
     def _trades_payload(self, key: str) -> Optional[dict]:
+        if "__BT__" in key:
+            suite_id, raw_key = key.split("__BT__", 1)
+            if is_safe_key(suite_id) and is_safe_key(raw_key):
+                bt_trades_dir = os.path.join(REPO_DIR, "backtest_reports", suite_id, "trades")
+                csv_path = os.path.join(bt_trades_dir, f"{raw_key}.csv")
+                state_path = os.path.join(bt_trades_dir, f"{raw_key}_state.json")
+                starting = 1_000_000.0
+                if "30k" in suite_id:
+                    starting = 30_000.0
+                elif "100k" in suite_id or "1lakh" in suite_id:
+                    starting = 100_000.0
+                if os.path.isfile(state_path):
+                    try:
+                        with open(state_path, "r", encoding="utf-8") as fh:
+                            starting = _safe_float(json.load(fh).get("starting_balance"), starting)
+                    except Exception:
+                        pass
+                return build_trades_payload(csv_path, key, starting_balance=starting)
         state = self.store.read_state(key)
         starting = _safe_float(state.get("starting_balance")) if state else 1_000_000.0
         return build_trades_payload(

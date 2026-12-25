@@ -77,7 +77,7 @@ def load_backtest_snapshot(
                     pnl = _safe_float(r.get("realized_pnl"))
                     rows.append(
                         {
-                            "strategy_key": f"{f_info['id']}::{key}",
+                            "strategy_key": f"{f_info['id']}__BT__{key}",
                             "algo": f"{r.get('algo', algo_key)} [{f_info['id']}]",
                             "execution_mode": r.get("execution_mode", "?"),
                             "sl_tp_preset": r.get("sl_tp_preset", "?"),
