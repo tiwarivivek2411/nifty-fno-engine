@@ -9,10 +9,11 @@ class OIFlowAlgo(BaseAlgorithm):
     falls back to smoothed volume-weighted flow impulse when OI data is absent.
     """
 
-    def __init__(self, period: int = 8):
+    def __init__(self, period: int = 8, use_live_oi: bool = True):
         super().__init__()
         self.period = period
-        self.name = f"OI_Flow_{period}"
+        self.use_live_oi = use_live_oi
+        self.name = f"OI_Flow_{period}" if use_live_oi else f"OI_Flow_CLV_{period}"
 
     def generate_bias(self) -> str:
         if len(self.data_buffer) < self.period + 3:
@@ -24,7 +25,7 @@ class OIFlowAlgo(BaseAlgorithm):
         close = self.data_buffer["close"].astype(float)
         ema = close.ewm(span=self.period, adjust=False).mean().iloc[-1]
 
-        has_oi = (of["oi_delta"].abs() > 0).any()
+        has_oi = self.use_live_oi and (of["oi_delta"].abs() > 0).any()
         if has_oi:
             if oi_flow > 0 and delta_flow > 0 and close.iloc[-1] > ema:
                 return "BULLISH"
@@ -37,3 +38,10 @@ class OIFlowAlgo(BaseAlgorithm):
         if delta_flow < 0 and close.iloc[-1] < ema and of["imbalance"].iloc[-1] < -0.15:
             return "BEARISH"
         return "HOLD"
+
+
+class OIFlowCLVAlgo(OIFlowAlgo):
+    """Exact backtest-parity OI_Flow variant using CLV/candle pressure even in live mode."""
+
+    def __init__(self, period: int = 8):
+        super().__init__(period=period, use_live_oi=False)

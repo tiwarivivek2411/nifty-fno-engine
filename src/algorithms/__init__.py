@@ -22,7 +22,7 @@ from .williams_r import WilliamsRAlgo
 from .cvd_divergence import CVDDivergenceAlgo
 from .orderbook_imbalance import OrderbookImbalanceAlgo
 from .delta_surge import DeltaSurgeAlgo
-from .oi_flow import OIFlowAlgo
+from .oi_flow import OIFlowAlgo, OIFlowCLVAlgo
 from .footprint import FootprintImbalanceAlgo
 from .footprint_variants import (
     CVDSlopeAlgo,
@@ -56,6 +56,7 @@ ALGO_REGISTRY = {
     "orderbook_imbalance": OrderbookImbalanceAlgo,
     "delta_surge": DeltaSurgeAlgo,
     "oi_flow": OIFlowAlgo,
+    "oi_flow_clv": OIFlowCLVAlgo,
     "footprint": FootprintImbalanceAlgo,
     "footprint_poc_rejection": FootprintPOCRejectionAlgo,
     "footprint_absorption": FootprintAbsorptionAlgo,
@@ -90,6 +91,7 @@ __all__ = [
     "OrderbookImbalanceAlgo",
     "DeltaSurgeAlgo",
     "OIFlowAlgo",
+    "OIFlowCLVAlgo",
     "FootprintImbalanceAlgo",
     "FootprintPOCRejectionAlgo",
     "FootprintAbsorptionAlgo",
